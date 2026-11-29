@@ -31,6 +31,9 @@ class Settings:
     X_AI_API_KEY = os.getenv("X_AI_API_KEY")
     COMPETITIONS_API_URL = os.getenv("COMPETITIONS_API_URL")
 
+    # 배치 완료 웹훅을 받을 API Gateway 주소 ({주소}/webhook/openai/text, /images)
+    LAMBDA_API_GATEWAY_URL = os.getenv("LAMBDA_API_GATEWAY_URL")
+
     TIMEZONE = ZoneInfo("Asia/Seoul")
 
 

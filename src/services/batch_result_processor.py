@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from src.api.dto import CompetitionBatchRequest
 from src.backend_client import post_competition
 from src.config import settings
+from src.llm.batch_webhooks import ensure_batch_webhook
 from src.llm.dto import CategoryEnum, ExtractedFields
 from src.llm.openai_client import client
 from src.llm.prompts import FIELDS_DESCRIPTION
@@ -212,11 +213,13 @@ async def submit_image_batch(
     # 배치 완료 전에 결과 처리 단계가 컨텍스트를 읽을 수 있도록 배치 생성 전에 먼저 저장
     await asyncio.to_thread(save_batch_context, context_s3_key, document)
 
+    await ensure_batch_webhook("image")
     batch = await client.batches.create(
         input_file_id=input_file.id,
         endpoint=BATCH_ENDPOINT,
         completion_window=BATCH_COMPLETION_WINDOW,
         metadata={
+            # 웹훅은 모든 배치 이벤트를 받으므로 수신 측에서 이 값으로 종류를 구분
             "request_type": "image",
             "window_start": str(document["window_start"]),
             "window_end": str(document["window_end"]),
