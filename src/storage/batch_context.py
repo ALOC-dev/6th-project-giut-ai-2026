@@ -23,6 +23,11 @@ def batch_context_key(window_end: datetime) -> str:
     return f"{settings.BATCH_CONTEXT_S3_PREFIX}/{window_end_kst}.json"
 
 
+def image_batch_context_key(text_context_key: str) -> str:
+    """텍스트 배치 컨텍스트 키에서 이미지 배치 컨텍스트 키 생성 (같은 구간끼리 짝을 이룸)"""
+    return text_context_key.removesuffix(".json") + "_image.json"
+
+
 def save_batch_context(key: str, document: dict) -> None:
     _s3.put_object(
         Bucket=settings.BATCH_CONTEXT_S3_BUCKET,

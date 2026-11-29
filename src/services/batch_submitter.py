@@ -32,7 +32,13 @@ from src.constants import (
 )
 from src.llm.dto import ExtractedFields
 from src.llm.openai_client import client
-from src.llm.prompts import FIELDS_DESCRIPTION, CONTEST_TEXT_PROMPT, UOS_TEXT_PROMPT
+from src.llm.prompts import (
+    FIELDS_DESCRIPTION,
+    CONTEST_IMAGE_PROMPT,
+    CONTEST_TEXT_PROMPT,
+    UOS_IMAGE_PROMPT,
+    UOS_TEXT_PROMPT,
+)
 from src.parsers.contest_korea_parser import parse_contest_korea
 from src.parsers.uos_rss_parser import parse_uos_rss
 from src.storage.batch_context import batch_context_key, save_batch_context
@@ -276,13 +282,52 @@ def _text_request_line(
     else:
         prompt = CONTEST_TEXT_PROMPT
         prompt_cache_key = settings.TEXT_CACHE_KEY
+    return _request_line(
+        custom_id,
+        prompt,
+        [{"type": "text", "text": page_text}],
+        keys,
+        prompt_cache_key,
+    )
+
+
+def image_request_line(
+    custom_id: str, image_urls: list[str], keys: list[str], is_uos: bool
+) -> dict:
+    """extract_fields_from_images와 동일한 요청 본문을 Batch API 입력 한 줄 형식으로 생성
+
+    배치에서는 이미지 로드 실패 시 Base64 재요청을 할 수 없으므로 URL만 전달
+    """
+    if is_uos:
+        prompt = UOS_IMAGE_PROMPT
+        prompt_cache_key = settings.UOS_IMAGE_CACHE_KEY
+    else:
+        prompt = CONTEST_IMAGE_PROMPT
+        prompt_cache_key = settings.IMAGE_CACHE_KEY
+    return _request_line(
+        custom_id,
+        prompt,
+        [{"type": "image_url", "image_url": {"url": url}} for url in image_urls],
+        keys,
+        prompt_cache_key,
+    )
+
+
+def _request_line(
+    custom_id: str,
+    prompt: str,
+    user_content: list[dict],
+    keys: list[str],
+    prompt_cache_key: str | None,
+) -> dict:
+    """기본 프롬프트에 추출할 키 설명을 붙여 Batch API 입력 한 줄 생성"""
     prompt += "\n".join(FIELDS_DESCRIPTION[key] for key in keys)
 
     body = {
         "model": settings.OPENAI_MODEL,
         "messages": [
             {"role": "developer", "content": [{"type": "text", "text": prompt}]},
-            {"role": "user", "content": [{"type": "text", "text": page_text}]},
+            {"role": "user", "content": user_content},
         ],
         # chat.completions.parse()가 pydantic 모델을 변환하는 방식과 동일
         "response_format": type_to_response_format_param(

@@ -1,0 +1,308 @@
+"""OpenAI Batch API 텍스트 필드 추출 결과를 후처리/필터링 후 백엔드로 전송
+
+batch_submitter.py에서 저장한 S3 컨텍스트 문서를 불러와 custom_id별 context에
+배치 응답 필드를 합친 뒤, collector.py와 같은 기준으로 필터링한다.
+- 비어 있는 필드가 없거나 이미지가 없는 페이지: CompetitionBatchRequest 형식으로 바로 전송
+- 비어 있는 필드가 있고 이미지가 있는 페이지: 이미지 필드 추출 배치로 제출
+  (이미지 배치 결과 처리 및 전송은 별도 단계에서 수행)
+"""
+
+import asyncio
+import json
+import logging
+from typing import Any, Iterable
+
+from pydantic import ValidationError
+
+from src.api.dto import CompetitionBatchRequest
+from src.backend_client import post_competition
+from src.config import settings
+from src.llm.dto import CategoryEnum, ExtractedFields
+from src.llm.openai_client import client
+from src.llm.prompts import FIELDS_DESCRIPTION
+from src.services.batch_submitter import (
+    BATCH_COMPLETION_WINDOW,
+    BATCH_ENDPOINT,
+    image_request_line,
+)
+from src.services.collector import InvalidContestError, check_valid_activity_after_text
+from src.storage.batch_context import (
+    image_batch_context_key,
+    load_batch_context,
+    save_batch_context,
+)
+from src.storage.collector_state import save_contest_korea_state
+
+logger = logging.getLogger(__name__)
+
+# CompetitionBatchRequest로 보낼 필드 (context의 source, keys 등 내부용 키 제외)
+COMPETITION_FIELDS = (*FIELDS_DESCRIPTION, "images", "urls")
+
+
+class BatchResponseError(Exception):
+    """배치 응답 한 줄이 실패했거나 형식에 맞지 않을 때 발생하는 예외"""
+
+
+def _iter_output_lines(batch_output: str | Iterable[dict]) -> Iterable[dict]:
+    """JSONL 문자열 또는 이미 파싱된 줄 목록을 dict 단위로 반환"""
+    if isinstance(batch_output, str):
+        for line in batch_output.splitlines():
+            if line.strip():
+                yield json.loads(line)
+    else:
+        yield from batch_output
+
+
+def _parse_response_line(line: dict, keys: list[str]) -> dict:
+    """배치 출력 한 줄에서 구조화 응답을 꺼내 SelectedExtractedFields로 검증
+
+    반환값의 Enum·날짜는 extract_fields_from_text와 같이 파이썬 객체로 변환됨
+    """
+    if line.get("error"):
+        raise BatchResponseError(f"배치 요청 실패: {line['error']}")
+
+    response = line.get("response") or {}
+    if response.get("status_code") != 200:
+        raise BatchResponseError(
+            f"응답 상태 코드 오류 ({response.get('status_code')}): {response.get('body')}"
+        )
+
+    choice = response["body"]["choices"][0]
+    message = choice["message"]
+    if message.get("refusal"):
+        raise BatchResponseError(f"모델이 응답을 거부함: {message['refusal']}")
+    if choice.get("finish_reason") != "stop":
+        raise BatchResponseError(f"응답이 완료되지 않음: {choice.get('finish_reason')}")
+
+    model = ExtractedFields.select_fields(keys)
+    try:
+        return model.model_validate_json(message["content"]).to_dict()
+    except ValidationError as exc:
+        raise BatchResponseError(f"응답 형식 오류: {exc}") from exc
+
+
+def _typed_prefilled(prefilled: dict) -> dict:
+    """S3에 문자열로 저장된 파서 추출값(Enum value, ISO 날짜)을 다시 파이썬 객체로 변환"""
+    if not prefilled:
+        return {}
+    return ExtractedFields.select_fields(list(prefilled)).model_validate(prefilled).to_dict()
+
+
+def _merge_fields(context: dict) -> dict:
+    """응답이 합쳐진 context를 CompetitionBatchRequest 필드 형태로 모은 뒤 텍스트 기준 필터링
+
+    InvalidContestError: 등록 기준에 맞지 않는 활동
+    """
+    fields = {key: None for key in FIELDS_DESCRIPTION}
+    fields.update(_typed_prefilled(context.get("prefilled", {})))
+    fields.update({key: context[key] for key in COMPETITION_FIELDS if key in context})
+
+    check_valid_activity_after_text(fields)
+    return fields
+
+
+def _finalize_competition(fields: dict) -> dict:
+    """카테고리 기본값 지정 후 전송 전 개별 검증"""
+    if not fields["category"]:
+        # 카테고리 분류에 실패했을 경우 '기타'로 분류
+        fields["category"] = [CategoryEnum.ETC]
+
+    # 백엔드 전송 시 한 건 때문에 전체 요청이 실패하지 않도록 미리 개별 검증
+    CompetitionBatchRequest.model_validate(fields)
+    return fields
+
+
+def merge_batch_results(
+    contexts: dict[str, dict], batch_output: str | Iterable[dict]
+) -> tuple[list[dict], dict[str, dict], list[dict]]:
+    """custom_id별 context에 배치 응답 필드를 추가하고 다음 단계별로 분류
+
+    - 응답이 실패했거나 없는 페이지, 필터링된 페이지는 로그만 남기고 제외
+    - has_text_request가 False인 페이지는 파서 추출값(prefilled)만으로 처리
+    - 텍스트 추출 후에도 비어 있는 필드가 있고 이미지가 있으면 이미지 추출 대상으로 분류
+
+    반환값: (바로 전송할 공모전 목록, custom_id별 이미지 추출 대기 컨텍스트, 이미지 배치 요청 줄)
+    """
+    responses = {}
+    for line in _iter_output_lines(batch_output):
+        custom_id = line.get("custom_id")
+        if custom_id not in contexts:
+            logger.warning("컨텍스트에 없는 custom_id 응답 무시: %s", custom_id)
+            continue
+        responses[custom_id] = line
+
+    competitions = []
+    image_contexts = {}
+    image_lines = []
+    for custom_id, context in contexts.items():
+        source_url = context.get("source_url")
+        try:
+            if context.get("has_text_request"):
+                line = responses.get(custom_id)
+                if line is None:
+                    raise BatchResponseError("배치 응답 없음")
+                context.update(_parse_response_line(line, context["keys"]))
+            fields = _merge_fields(context)
+
+            missing_keys = [key for key in FIELDS_DESCRIPTION if fields[key] is None]
+            image_urls = [url for url in fields.get("images") or [] if url]
+            if missing_keys and image_urls:
+                image_lines.append(
+                    image_request_line(
+                        custom_id,
+                        image_urls,
+                        missing_keys,
+                        is_uos=context.get("source") == "uos",
+                    )
+                )
+                image_contexts[custom_id] = {
+                    "source": context.get("source"),
+                    "source_url": source_url,
+                    "fields": fields,
+                    "keys": missing_keys,
+                }
+            else:
+                competitions.append(_finalize_competition(fields))
+        except InvalidContestError as exc:
+            # 등록 기준에 맞지 않는 활동은 정상 필터링이므로 traceback 없이 기록
+            logger.info("필터링됨: %s (%s)", source_url, exc)
+        except BatchResponseError as exc:
+            logger.error("배치 응답 처리 실패: %s %s (%s)", custom_id, source_url, exc)
+        except Exception:
+            # 한 페이지 실패가 전체 처리를 중단시키지 않도록 로그만 남기고 제외
+            logger.exception("배치 결과 후처리 실패: %s %s", custom_id, source_url)
+
+    return competitions, image_contexts, image_lines
+
+
+async def submit_image_batch(
+    text_document: dict,
+    text_context_key: str,
+    image_contexts: dict[str, dict],
+    image_lines: list[dict],
+) -> tuple[str, str]:
+    """이미지 필드 추출 요청을 배치로 제출하고 결과 처리에 필요한 컨텍스트를 S3에 저장
+
+    S3 컨텍스트 문서({텍스트 컨텍스트 키}_image.json) 구성:
+        window_start, window_end: 수집 구간 (텍스트 배치와 동일)
+        text_context_key: 짝이 되는 텍스트 배치 컨텍스트 키
+        batch_id, input_file_id: 제출한 이미지 배치 정보
+        contexts: custom_id별
+            fields: 텍스트 단계까지 합쳐진 CompetitionBatchRequest 필드
+            keys: 이미지에서 추출을 요청한 비어 있는 필드
+
+    반환값: (batch_id, 이미지 컨텍스트 키)
+    """
+    context_s3_key = image_batch_context_key(text_context_key)
+    document = {
+        "window_start": text_document.get("window_start"),
+        "window_end": text_document.get("window_end"),
+        "text_context_key": text_context_key,
+        "batch_id": None,
+        "input_file_id": None,
+        "contexts": image_contexts,
+    }
+
+    jsonl = "\n".join(json.dumps(line, ensure_ascii=False) for line in image_lines)
+    input_file = await client.files.create(
+        file=("image_extraction_batch.jsonl", jsonl.encode("utf-8")),
+        purpose="batch",
+    )
+    document["input_file_id"] = input_file.id
+    # 배치 완료 전에 결과 처리 단계가 컨텍스트를 읽을 수 있도록 배치 생성 전에 먼저 저장
+    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+
+    batch = await client.batches.create(
+        input_file_id=input_file.id,
+        endpoint=BATCH_ENDPOINT,
+        completion_window=BATCH_COMPLETION_WINDOW,
+        metadata={
+            "request_type": "image",
+            "window_start": str(document["window_start"]),
+            "window_end": str(document["window_end"]),
+            "context_s3_key": context_s3_key,
+        },
+    )
+    document["batch_id"] = batch.id
+    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    logger.info("이미지 배치 제출 완료: %s (요청 %d건)", batch.id, len(image_lines))
+    return batch.id, context_s3_key
+
+
+async def process_batch_results(
+    batch_output: str | Iterable[dict], context_s3_key: str
+) -> dict:
+    """텍스트 배치 응답을 컨텍스트와 합쳐 이미지 배치 제출 및 백엔드 전송
+
+    batch_output: 배치 출력 파일 내용(JSONL 문자열) 또는 줄 단위 dict 목록
+    context_s3_key: 배치 metadata의 context_s3_key
+
+    이미지 배치 제출과 백엔드 전송이 성공하면(또는 보낼 공모전이 없으면)
+    컨텍스트의 last_str_nos를 수집 상태로 저장
+    실패 시 예외를 그대로 전파하며 수집 상태는 갱신하지 않음 (다음 수집에서 재시도)
+
+    반환값: total(페이지 수), sent(전송 건수), image_requests(이미지 배치 요청 수),
+        image_batch_id, image_context_s3_key, context_s3_key
+    """
+    document = await asyncio.to_thread(load_batch_context, context_s3_key)
+    contexts = document.get("contexts", {})
+
+    competitions, image_contexts, image_lines = merge_batch_results(
+        contexts, batch_output
+    )
+
+    image_batch_id = image_context_s3_key = None
+    if image_lines:
+        image_batch_id, image_context_s3_key = await submit_image_batch(
+            document, context_s3_key, image_contexts, image_lines
+        )
+
+    if competitions:
+        await asyncio.to_thread(post_competition, competitions, settings.X_AI_API_KEY)
+        logger.info(
+            "백엔드 전송 완료: %d건 (페이지 %d건, 이미지 추출 대기 %d건)",
+            len(competitions),
+            len(contexts),
+            len(image_lines),
+        )
+    else:
+        logger.info(
+            "백엔드로 바로 전송할 공모전이 없음 (페이지 %d건, 이미지 추출 대기 %d건)",
+            len(contexts),
+            len(image_lines),
+        )
+
+    if document.get("last_str_nos"):
+        await asyncio.to_thread(save_contest_korea_state, document["last_str_nos"])
+
+    return {
+        "total": len(contexts),
+        "sent": len(competitions),
+        "image_requests": len(image_lines),
+        "image_batch_id": image_batch_id,
+        "image_context_s3_key": image_context_s3_key,
+        "context_s3_key": context_s3_key,
+    }
+
+
+async def process_completed_batch(batch_id: str) -> dict:
+    """완료된 배치의 출력/에러 파일과 metadata의 context_s3_key로 process_batch_results 실행"""
+    batch = await client.batches.retrieve(batch_id)
+    if batch.status != "completed":
+        raise RuntimeError(f"완료되지 않은 배치: {batch_id} ({batch.status})")
+
+    metadata = batch.metadata or {}
+    if metadata.get("request_type") == "image":
+        raise NotImplementedError(f"이미지 배치 결과 처리는 아직 지원하지 않음: {batch_id}")
+
+    context_s3_key = metadata.get("context_s3_key")
+    if not context_s3_key:
+        raise RuntimeError(f"배치 metadata에 context_s3_key가 없음: {batch_id}")
+
+    lines: list[dict[str, Any]] = []
+    for file_id in (batch.output_file_id, batch.error_file_id):
+        if file_id:
+            content = await client.files.content(file_id)
+            lines.extend(_iter_output_lines(content.text))
+
+    return await process_batch_results(lines, context_s3_key)
