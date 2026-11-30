@@ -1,5 +1,8 @@
+from dataclasses import dataclass
 from datetime import date
+from typing import Literal
 
+from config.settings import settings
 from llm.dto import ActivityKindEnum, CategoryEnum
 
 FIELDS_DESCRIPTION = {
@@ -59,6 +62,39 @@ UOS_IMAGE_PROMPT = f"""
 
 반드시 아래 키를 모두 포함한 JSON 객체 하나만 출력하고, JSON 앞뒤에 다른 텍스트를 붙이지 마라.
 """
+
+
+@dataclass(frozen=True)
+class PromptSet:
+    """요청 종류(text/image)별 프롬프트와 캐시 키 묶음 (같은 프롬프트끼리 같은 캐시 키 공유)"""
+
+    text_prompt: str
+    image_prompt: str
+    text_cache_key: str | None
+    image_cache_key: str | None
+
+    def get(self, request_type: Literal["text", "image"]) -> tuple[str, str | None]:
+        """(프롬프트, 캐시 키) 반환"""
+        if request_type == "text":
+            return self.text_prompt, self.text_cache_key
+        return self.image_prompt, self.image_cache_key
+
+
+# 콘테스트코리아 상세 페이지용 (기본값)
+CONTEST_PROMPTS = PromptSet(
+    text_prompt=CONTEST_TEXT_PROMPT,
+    image_prompt=CONTEST_IMAGE_PROMPT,
+    text_cache_key=settings.TEXT_CACHE_KEY,
+    image_cache_key=settings.IMAGE_CACHE_KEY,
+)
+
+# 대학 공지사항용 (공모전이 아닌 공지를 '부적합'으로 분류하는 지시 포함)
+UOS_PROMPTS = PromptSet(
+    text_prompt=UOS_TEXT_PROMPT,
+    image_prompt=UOS_IMAGE_PROMPT,
+    text_cache_key=settings.UOS_TEXT_CACHE_KEY,
+    image_cache_key=settings.UOS_IMAGE_CACHE_KEY,
+)
 
 
 if __name__ == "__main__":

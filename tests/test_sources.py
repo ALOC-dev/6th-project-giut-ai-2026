@@ -7,7 +7,13 @@ from types import SimpleNamespace
 import pytest
 
 from config.settings import settings
-from llm.prompts import CONTEST_TEXT_PROMPT, FIELDS_DESCRIPTION, UOS_TEXT_PROMPT
+from llm.prompts import (
+    CONTEST_IMAGE_PROMPT,
+    CONTEST_PROMPTS,
+    FIELDS_DESCRIPTION,
+    UOS_PROMPTS,
+    UOS_TEXT_PROMPT,
+)
 from services import batch_submitter as submitter
 from sources import SOURCES, find_source_by_url, get_source
 from sources.base import Source
@@ -36,8 +42,13 @@ def test_find_source_by_url(url, name):
 
 
 def test_source_prompts():
-    assert get_source("uos").text_prompt == UOS_TEXT_PROMPT
-    assert get_source("contest_korea").text_prompt == CONTEST_TEXT_PROMPT
+    assert get_source("uos").prompts is UOS_PROMPTS
+    assert get_source("contest_korea").prompts is CONTEST_PROMPTS
+    assert UOS_PROMPTS.get("text") == (UOS_TEXT_PROMPT, settings.UOS_TEXT_CACHE_KEY)
+    assert CONTEST_PROMPTS.get("image") == (
+        CONTEST_IMAGE_PROMPT,
+        settings.IMAGE_CACHE_KEY,
+    )
     assert all(name == source.name for name, source in SOURCES.items())
 
 
@@ -176,9 +187,7 @@ def test_submit_extraction_batch_skips_failed_source(monkeypatch, fake_env):
     ok = FakeSource("ok", [{"source_url": "https://a"}], state={"cursor": 2})
     stateless = FakeSource("stateless", [{"source_url": "https://b"}], text=None)
     broken = FakeSource("broken", error=RuntimeError("site down"))
-    _use_sources(
-        monkeypatch, ok, stateless, broken, saved_states={"ok": {"cursor": 1}}
-    )
+    _use_sources(monkeypatch, ok, stateless, broken, saved_states={"ok": {"cursor": 1}})
 
     result = asyncio.run(submitter.submit_extraction_batch(RUN_AT))
 

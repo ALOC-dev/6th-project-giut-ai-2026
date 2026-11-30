@@ -9,8 +9,7 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 
-from config.settings import settings
-from llm.prompts import CONTEST_IMAGE_PROMPT, CONTEST_TEXT_PROMPT
+from llm.prompts import CONTEST_PROMPTS, PromptSet
 
 
 class Source(ABC):
@@ -19,17 +18,8 @@ class Source(ABC):
     # 이 사이트 게시물로 판단할 도메인 (하위 도메인 포함)
     hostnames: tuple[str, ...] = ()
 
-    # 사이트 전용 프롬프트가 필요하면 하위 클래스에서 덮어씀
-    text_prompt: str = CONTEST_TEXT_PROMPT
-    image_prompt: str = CONTEST_IMAGE_PROMPT
-
-    @property
-    def text_cache_key(self) -> str | None:
-        return settings.TEXT_CACHE_KEY
-
-    @property
-    def image_cache_key(self) -> str | None:
-        return settings.IMAGE_CACHE_KEY
+    # 사용할 프롬프트/캐시 키 묶음 (llm/prompts.py의 PromptSet 중 선택)
+    prompts: PromptSet = CONTEST_PROMPTS
 
     def matches_url(self, url: str) -> bool:
         hostname = (urlparse(url).hostname or "").lower()

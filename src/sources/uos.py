@@ -7,7 +7,7 @@ import logging
 
 from config.constants import UOS_HOSTNAME, UrlType
 from config.settings import settings
-from llm.prompts import FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT, UOS_TEXT_PROMPT
+from llm.prompts import FIELDS_DESCRIPTION, UOS_PROMPTS
 from parsers.uos_rss_parser import parse_uos_rss
 from sources.base import Source
 from utils.official_url import filter_official_url, plain_text_to_link_blocks
@@ -39,16 +39,7 @@ def _published_in_range(page: dict, start: datetime, end: datetime) -> bool:
 class UosSource(Source):
     name = "uos"
     hostnames = (UOS_HOSTNAME,)
-    text_prompt = UOS_TEXT_PROMPT
-    image_prompt = UOS_IMAGE_PROMPT
-
-    @property
-    def text_cache_key(self) -> str | None:
-        return settings.UOS_TEXT_CACHE_KEY
-
-    @property
-    def image_cache_key(self) -> str | None:
-        return settings.UOS_IMAGE_CACHE_KEY
+    prompts = UOS_PROMPTS
 
     async def collect(self, start: datetime, end: datetime, state) -> tuple[list[dict], None]:
         """[start, end) 사이에 게시된 시립대 공지 파싱 (일반/학사 공지 중복 제거)"""
