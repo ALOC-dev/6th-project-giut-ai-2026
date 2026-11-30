@@ -14,7 +14,7 @@ FIELDS_DESCRIPTION = {
     "activity_kind": f"- activity_kind (string): 활동 종류 또는 성격({", ".join([f"'{e.value}'" for e in ActivityKindEnum])} 중 택1). 공모전, 대회, 프로그램 등의 대외활동이 아닌 경우, 여러 행사에 대한 정보 나열인 경우 '부적합'을 선택할 것",
     "category": f"- category (list[string]): 활동 분야 ({", ".join([f"'{e.value}'" for e in CategoryEnum])} 중 택1), 한 가지 분야만으로 특정할 수 없는 불가피한 경우에만 추가 선택할 수 있으며 최대 3개까지 허용",
     "is_team": "- is_team (boolean): 팀으로 신청 가능 여부 (팀 가능 여부가 명시되지 않은 경우 '개인 참가만 가능'이라는 확실한 근거가 없으면 null)",
-    "is_team_evidence": "- is_team_evidence (string): 팀 참가 가능 여부 또는 개인 참가만 가능 여부가 명시된 근거 문장 1개. 둘 중 하나라도 알 수 없는 경우 null",
+    # "is_team_evidence": "- is_team_evidence (string): 팀 참가 가능 여부 또는 개인 참가만 가능 여부가 명시된 근거 문장 1개. 둘 중 하나라도 알 수 없는 경우 null",
     "summary": "- summary (string): 앞서 추출한 항목을 제외하고 활동 주제를 1문장으로 간결하게 요약. 문장 부호 없이 명사형 종결 사용",
 }
 
