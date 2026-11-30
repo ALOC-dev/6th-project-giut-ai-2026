@@ -3,8 +3,8 @@ import logging
 from datetime import datetime
 
 from src.llm.dto import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
-from src.config import settings
-from src.constants import UrlType
+from src.config.settings import settings
+from config.constants import UrlType
 from src.llm.field_extractor import extract_fields_from_text, extract_fields_from_images
 from src.llm.prompts import FIELDS_DESCRIPTION
 from src.parsers.uos_rss_parser import parse_uos_rss

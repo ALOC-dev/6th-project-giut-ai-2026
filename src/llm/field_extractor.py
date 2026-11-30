@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 from openai import BadRequestError
 import requests
 
-from src.config import settings
+from src.config.settings import settings
 from src.llm.openai_client import create_json_completion
 from src.llm.dto import ExtractedFields
 from src.llm.prompts import (

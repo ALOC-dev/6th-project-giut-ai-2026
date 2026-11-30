@@ -9,7 +9,7 @@ OpenAI 웹훅은 배치별로 URL을 지정할 수 없고 프로젝트 단위로
 import logging
 from typing import Literal
 
-from src.config import settings
+from src.config.settings import settings
 from src.llm.openai_client import client
 
 logger = logging.getLogger(__name__)

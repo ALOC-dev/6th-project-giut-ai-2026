@@ -6,7 +6,7 @@ import requests
 from pydantic import TypeAdapter
 
 from src.api.dto import CompetitionBatchRequest
-from src.config import settings
+from src.config.settings import settings
 from src.utils.log_handler import write_backend_request_log
 
 COMPETITIONS_API_URL = settings.COMPETITIONS_API_URL

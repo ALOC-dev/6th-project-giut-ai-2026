@@ -19,7 +19,7 @@ from pydantic import ValidationError
 
 from src.api.dto import CompetitionBatchRequest
 from src.backend_client import post_competition
-from src.config import settings
+from src.config.settings import settings
 from src.llm.batch_webhooks import BatchRequestType, ensure_batch_webhook
 from src.llm.dto import CategoryEnum, ExtractedFields
 from src.llm.openai_client import client
@@ -89,7 +89,11 @@ def _typed_prefilled(prefilled: dict) -> dict:
     """S3에 문자열로 저장된 파서 추출값(Enum value, ISO 날짜)을 다시 파이썬 객체로 변환"""
     if not prefilled:
         return {}
-    return ExtractedFields.select_fields(list(prefilled)).model_validate(prefilled).to_dict()
+    return (
+        ExtractedFields.select_fields(list(prefilled))
+        .model_validate(prefilled)
+        .to_dict()
+    )
 
 
 def _merge_fields(context: dict) -> dict:
@@ -100,6 +104,9 @@ def _merge_fields(context: dict) -> dict:
     fields = {key: None for key in FIELDS_DESCRIPTION}
     fields.update(_typed_prefilled(context.get("prefilled", {})))
     fields.update({key: context[key] for key in COMPETITION_FIELDS if key in context})
+    if fields.get("images") is not None:
+        # 콘테스트코리아 대표 이미지가 없으면 빈 문자열이 들어오므로 제외
+        fields["images"] = [url for url in fields["images"] if url]
 
     check_valid_activity_after_text(fields)
     return fields
@@ -149,7 +156,7 @@ def merge_batch_results(
             fields = _merge_fields(context)
 
             missing_keys = [key for key in FIELDS_DESCRIPTION if fields[key] is None]
-            image_urls = [url for url in fields.get("images") or [] if url]
+            image_urls = fields.get("images") or []
             if missing_keys and image_urls:
                 image_lines.append(
                     image_request_line(
@@ -233,8 +240,6 @@ async def submit_image_batch(
     await asyncio.to_thread(save_batch_context, context_s3_key, document)
     logger.info("이미지 배치 제출 완료: %s (요청 %d건)", batch.id, len(image_lines))
     return batch.id, context_s3_key
-
-
 
 
 async def _mark_processed(context_s3_key: str, document: dict) -> None:
@@ -345,7 +350,11 @@ def merge_image_batch_results(
                     raise BatchResponseError("배치 응답 없음")
                 image_fields = _parse_response_line(line, context["keys"])
                 fields.update(
-                    {key: value for key, value in image_fields.items() if value is not None}
+                    {
+                        key: value
+                        for key, value in image_fields.items()
+                        if value is not None
+                    }
                 )
             except BatchResponseError as exc:
                 logger.warning(
@@ -361,7 +370,9 @@ def merge_image_batch_results(
             logger.info("필터링됨: %s (%s)", source_url, exc)
         except Exception:
             # 한 페이지 실패가 전체 처리를 중단시키지 않도록 로그만 남기고 제외
-            logger.exception("이미지 배치 결과 후처리 실패: %s %s", custom_id, source_url)
+            logger.exception(
+                "이미지 배치 결과 후처리 실패: %s %s", custom_id, source_url
+            )
 
     return competitions
 
@@ -428,7 +439,9 @@ async def process_completed_batch(
         return None
 
     if batch.status != "completed":
-        logger.error("완료되지 않은 %s 배치: %s (%s)", request_type, batch_id, batch.status)
+        logger.error(
+            "완료되지 않은 %s 배치: %s (%s)", request_type, batch_id, batch.status
+        )
         return None
 
     context_s3_key = metadata.get("context_s3_key")

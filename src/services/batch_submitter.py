@@ -18,8 +18,8 @@ from bs4 import BeautifulSoup
 from openai.lib._parsing._completions import type_to_response_format_param
 import requests
 
-from src.config import settings
-from src.constants import (
+from src.config.settings import settings
+from config.constants import (
     APPLY_PATH_KEYWORDS,
     CAMPUSPICK_HOSTNAME,
     DACON_HOSTNAME,
@@ -446,9 +446,7 @@ def _contest_korea_request(index: int, page: dict) -> tuple[str, dict, dict | No
     }
     line = None
     if keys and page.get("full_text"):
-        line = _text_request_line(
-            custom_id, page["full_text"], keys, is_uos=False
-        )
+        line = _text_request_line(custom_id, page["full_text"], keys, is_uos=False)
     return custom_id, context, line
 
 

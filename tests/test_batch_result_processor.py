@@ -1,0 +1,552 @@
+import asyncio
+from datetime import date
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from src.config.settings import settings
+from src.llm import batch_webhooks
+from src.llm.dto import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
+from src.llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
+from src.services import batch_result_processor as processor
+from src.storage.batch_context import _json_default
+
+TEXT_KEY = "batch_contexts/20261129T1200.json"
+IMAGE_KEY = "batch_contexts/20261129T1200_image.json"
+UOS_KEYS = [key for key in FIELDS_DESCRIPTION if key != "title"]
+FULL = {
+    "host_organization": "서울시립대",
+    "target_participants": "대학생만 가능",
+    "is_for_enrolled_only": True,
+    "application_start_at": "2026-12-01",
+    "application_end_at": "2099-01-10",
+    "prize_info": "1등: 100만원",
+    "total_prize_amount": 1000000,
+    "activity_kind": "공모전",
+    "category": ["IT/개발"],
+    "is_team": True,
+    "summary": "요약",
+}
+
+
+def ok_line(custom_id: str, content: dict, finish_reason: str = "stop") -> dict:
+    return {
+        "id": f"req-{custom_id}",
+        "custom_id": custom_id,
+        "error": None,
+        "response": {
+            "status_code": 200,
+            "body": {
+                "choices": [
+                    {
+                        "finish_reason": finish_reason,
+                        "message": {
+                            "content": json.dumps(content, ensure_ascii=False),
+                            "refusal": None,
+                        },
+                    }
+                ]
+            },
+        },
+    }
+
+
+def empty(keys: list[str], **values) -> dict:
+    return {**{key: None for key in keys}, **values}
+
+
+def uos_context(title: str, images: list[str] | None = None) -> dict:
+    return {
+        "source": "uos",
+        "source_url": f"https://www.uos.ac.kr/{title}",
+        "title": title,
+        "images": images or [],
+        "urls": [{"type": "SOURCE_ORIGINAL", "url": f"https://www.uos.ac.kr/{title}"}],
+        "keys": UOS_KEYS,
+        "has_text_request": True,
+    }
+
+
+def jsonl(lines: list[dict]) -> str:
+    return "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
+
+
+class FakeEnv:
+    """S3, OpenAI, 백엔드 호출을 메모리로 대체"""
+
+    def __init__(self, monkeypatch):
+        self.store: dict[str, dict] = {}
+        self.posted: list[list[dict]] = []
+        self.state_saves: list[dict] = []
+        self.webhooks_ensured: list[str] = []
+        self.created_batches: list[dict] = []
+        self.uploaded: list[str] = []
+        self.files: dict[str, str] = {}
+        self.batches: dict[str, SimpleNamespace] = {}
+        self.post_error: Exception | None = None
+
+        env = self
+
+        class Files:
+            async def create(self, file, purpose):
+                env.uploaded.append(file[1].decode("utf-8"))
+                return SimpleNamespace(id=f"file-{len(env.uploaded)}")
+
+            async def content(self, file_id):
+                return SimpleNamespace(text=env.files[file_id])
+
+        class Batches:
+            async def create(self, **kwargs):
+                env.created_batches.append(kwargs)
+                batch_id = f"batch-image-{len(env.created_batches)}"
+                return SimpleNamespace(id=batch_id)
+
+            async def retrieve(self, batch_id):
+                return env.batches[batch_id]
+
+        async def ensure(request_type):
+            env.webhooks_ensured.append(request_type)
+
+        def post(competitions, api_key):
+            if env.post_error:
+                raise env.post_error
+            env.posted.append(competitions)
+
+        monkeypatch.setattr(
+            processor, "client", SimpleNamespace(files=Files(), batches=Batches())
+        )
+        monkeypatch.setattr(processor, "save_batch_context", self.save)
+        monkeypatch.setattr(processor, "load_batch_context", self.load)
+        monkeypatch.setattr(processor, "post_competition", post)
+        monkeypatch.setattr(
+            processor, "save_contest_korea_state", self.state_saves.append
+        )
+        monkeypatch.setattr(processor, "ensure_batch_webhook", ensure)
+
+    def save(self, key, document):
+        # 실제 S3 저장과 같은 JSON 직렬화를 거쳐 Enum·날짜가 문자열이 되도록 함
+        self.store[key] = json.loads(json.dumps(document, default=_json_default))
+
+    def load(self, key):
+        return json.loads(json.dumps(self.store[key]))
+
+    def add_batch(self, batch_id, metadata, output, status="completed"):
+        self.files[f"out-{batch_id}"] = output
+        self.batches[batch_id] = SimpleNamespace(
+            id=batch_id,
+            status=status,
+            metadata=metadata,
+            output_file_id=f"out-{batch_id}",
+            error_file_id=None,
+        )
+
+
+@pytest.fixture
+def env(monkeypatch):
+    return FakeEnv(monkeypatch)
+
+
+# ---------- 배치 응답 한 줄 파싱 ----------
+
+
+@pytest.mark.parametrize(
+    "line, message",
+    [
+        ({"custom_id": "a", "error": {"code": "x"}}, "배치 요청 실패"),
+        (
+            {
+                "custom_id": "a",
+                "error": None,
+                "response": {"status_code": 500, "body": {}},
+            },
+            "상태 코드",
+        ),
+        (ok_line("a", {"summary": "s"}, finish_reason="length"), "완료되지 않음"),
+        (ok_line("a", {"wrong": 1}), "형식 오류"),
+    ],
+)
+def test_parse_response_line_errors(line, message):
+    with pytest.raises(processor.BatchResponseError, match=message):
+        processor._parse_response_line(line, ["summary"])
+
+
+def test_parse_response_line_refusal():
+    line = ok_line("a", {"summary": "s"})
+    line["response"]["body"]["choices"][0]["message"]["refusal"] = "거부"
+    with pytest.raises(processor.BatchResponseError, match="거부"):
+        processor._parse_response_line(line, ["summary"])
+
+
+def test_parse_response_line_converts_types():
+    fields = processor._parse_response_line(ok_line("a", FULL), UOS_KEYS)
+    assert fields["target_participants"] is TargetParticipantsEnum.UNIV_ONLY
+    assert fields["activity_kind"] is ActivityKindEnum.CONTEST
+    assert fields["category"] == [CategoryEnum.IT_DEVELOP]
+    assert fields["application_end_at"] == date(2099, 1, 10)
+
+
+# ---------- 텍스트 배치 결과 병합 ----------
+
+
+def test_merge_batch_results_routes_each_page():
+    contexts = {
+        "uos-0": uos_context("바로전송", images=["a.png"]),
+        "uos-1": uos_context("이미지대기", images=["b.png"]),
+        "uos-2": uos_context("이미지없음"),
+        "uos-3": uos_context("마감지남", images=["c.png"]),
+        "uos-4": uos_context("응답없음", images=["d.png"]),
+        "contest_korea-1": {
+            "source": "contest_korea",
+            "source_url": "https://www.contestkorea.com/1",
+            "prefilled": {**FULL, "title": "전부 파서 추출"},
+            "images": ["", "detail.png"],
+            "urls": [],
+            "keys": [],
+            "has_text_request": False,
+        },
+    }
+    output = jsonl(
+        [
+            ok_line("uos-0", FULL),
+            ok_line("uos-1", {**FULL, "prize_info": None, "total_prize_amount": None}),
+            ok_line("uos-2", {**FULL, "is_team": None, "category": []}),
+            ok_line("uos-3", {**FULL, "application_end_at": "2020-01-01"}),
+            ok_line("unknown-9", FULL),
+        ]
+    )
+
+    competitions, image_contexts, image_lines = processor.merge_batch_results(
+        contexts, output
+    )
+
+    by_title = {c["title"]: c for c in competitions}
+    assert set(by_title) == {"바로전송", "이미지없음", "전부 파서 추출"}
+    # 응답 키가 context에 추가됨
+    assert contexts["uos-0"]["host_organization"] == "서울시립대"
+    # 이미지가 없으면 빈 필드가 있어도 바로 전송, 카테고리는 기타로 지정
+    assert by_title["이미지없음"]["is_team"] is None
+    assert by_title["이미지없음"]["category"] == [CategoryEnum.ETC]
+    # S3에 문자열로 저장된 prefilled가 Enum·날짜로 변환됨
+    assert by_title["전부 파서 추출"]["activity_kind"] is ActivityKindEnum.CONTEST
+    assert by_title["전부 파서 추출"]["application_end_at"] == date(2099, 1, 10)
+    # 빈 대표 이미지 링크는 제외
+    assert by_title["전부 파서 추출"]["images"] == ["detail.png"]
+
+    assert list(image_contexts) == ["uos-1"]
+    assert image_contexts["uos-1"]["keys"] == ["prize_info", "total_prize_amount"]
+    assert len(image_lines) == 1
+
+
+def test_image_request_line_uses_image_prompt_and_missing_keys():
+    contexts = {
+        "uos-1": uos_context("시립대", images=["b.png"]),
+        "contest_korea-1": {
+            "source": "contest_korea",
+            "source_url": "https://www.contestkorea.com/1",
+            "prefilled": {"title": "콘코"},
+            "images": ["", "main.png", "detail.png"],
+            "urls": [],
+            "keys": ["summary"],
+            "has_text_request": True,
+        },
+    }
+    output = jsonl(
+        [
+            ok_line("uos-1", {**FULL, "summary": None}),
+            ok_line("contest_korea-1", {"summary": "요약"}),
+        ]
+    )
+    _, image_contexts, image_lines = processor.merge_batch_results(contexts, output)
+    lines = {line["custom_id"]: line for line in image_lines}
+
+    uos_body = lines["uos-1"]["body"]
+    assert uos_body["messages"][0]["content"][0]["text"].startswith(UOS_IMAGE_PROMPT)
+    assert uos_body["messages"][1]["content"] == [
+        {"type": "image_url", "image_url": {"url": "b.png"}}
+    ]
+    assert list(uos_body["response_format"]["json_schema"]["schema"]["properties"]) == [
+        "summary"
+    ]
+
+    ck_body = lines["contest_korea-1"]["body"]
+    assert ck_body["messages"][0]["content"][0]["text"].startswith(CONTEST_IMAGE_PROMPT)
+    # 빈 이미지 링크는 제외
+    assert [c["image_url"]["url"] for c in ck_body["messages"][1]["content"]] == [
+        "main.png",
+        "detail.png",
+    ]
+    assert "title" not in image_contexts["contest_korea-1"]["keys"]
+
+
+# ---------- 텍스트 배치 처리 전체 흐름 ----------
+
+
+def _text_document(contexts: dict) -> dict:
+    return {
+        "window_start": "2026-11-29T00:00:00+09:00",
+        "window_end": "2026-11-29T12:00:00+09:00",
+        "last_str_nos": {"contest": 202611290001, "activity": 202611290002},
+        "batch_id": "batch-text",
+        "input_file_id": "file-text",
+        "contexts": contexts,
+    }
+
+
+def test_process_batch_results_submits_image_batch_and_posts(env):
+    env.store[TEXT_KEY] = _text_document(
+        {
+            "uos-0": uos_context("바로전송"),
+            "uos-1": uos_context("이미지대기", ["b.png"]),
+        }
+    )
+    output = jsonl(
+        [ok_line("uos-0", FULL), ok_line("uos-1", {**FULL, "is_team": None})]
+    )
+
+    result = asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+
+    assert result["sent"] == 1 and result["image_requests"] == 1
+    assert result["image_context_s3_key"] == IMAGE_KEY
+    assert [[c["title"] for c in batch] for batch in env.posted] == [["바로전송"]]
+    assert env.state_saves == [env.store[TEXT_KEY]["last_str_nos"]]
+    assert env.webhooks_ensured == ["image"]
+
+    metadata = env.created_batches[0]["metadata"]
+    assert metadata["request_type"] == "image"
+    assert metadata["context_s3_key"] == IMAGE_KEY
+
+    image_document = env.store[IMAGE_KEY]
+    assert image_document["batch_id"] == result["image_batch_id"]
+    assert image_document["text_context_key"] == TEXT_KEY
+    assert image_document["contexts"]["uos-1"]["keys"] == ["is_team"]
+    assert env.store[TEXT_KEY]["processed_at"]
+
+
+def test_process_batch_results_is_idempotent(env):
+    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
+    output = jsonl([ok_line("uos-0", FULL)])
+
+    asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+    result = asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+
+    assert result["skipped"] == "already_processed"
+    assert len(env.posted) == 1
+
+
+def test_retry_after_post_failure_does_not_resubmit_image_batch(env):
+    env.store[TEXT_KEY] = _text_document(
+        {
+            "uos-0": uos_context("바로전송"),
+            "uos-1": uos_context("이미지대기", ["b.png"]),
+        }
+    )
+    output = jsonl(
+        [ok_line("uos-0", FULL), ok_line("uos-1", {**FULL, "is_team": None})]
+    )
+
+    env.post_error = RuntimeError("backend down")
+    with pytest.raises(RuntimeError):
+        asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+    assert env.state_saves == []
+    assert "processed_at" not in env.store[TEXT_KEY]
+
+    env.post_error = None
+    result = asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+
+    assert len(env.created_batches) == 1
+    assert result["image_batch_id"] == "batch-image-1"
+    assert len(env.posted) == 1
+
+
+# ---------- 이미지 배치 처리 ----------
+
+
+def _prepare_image_document(env) -> None:
+    env.store[TEXT_KEY] = _text_document(
+        {
+            "uos-1": uos_context("이미지로채움", ["b.png"]),
+            "uos-2": uos_context("이미지실패", ["c.png"]),
+            "uos-3": uos_context("이미지로마감확인", ["d.png"]),
+        }
+    )
+    text_output = jsonl(
+        [
+            ok_line("uos-1", empty(UOS_KEYS, summary="요약1", is_team=True)),
+            ok_line("uos-2", empty(UOS_KEYS, summary="요약2")),
+            ok_line("uos-3", empty(UOS_KEYS, summary="요약3")),
+        ]
+    )
+    asyncio.run(processor.process_batch_results(text_output, TEXT_KEY))
+
+
+def test_process_image_batch_results(env):
+    _prepare_image_document(env)
+    keys_of = lambda cid: env.store[IMAGE_KEY]["contexts"][cid]["keys"]
+    output = jsonl(
+        [
+            ok_line(
+                "uos-1",
+                empty(
+                    keys_of("uos-1"),
+                    activity_kind="해커톤",
+                    application_end_at="2099-03-01",
+                    category=["디자인"],
+                ),
+            ),
+            # uos-2 응답 없음 → 텍스트 추출값만으로 전송
+            ok_line("uos-3", empty(keys_of("uos-3"), application_end_at="2020-01-01")),
+        ]
+    )
+
+    result = asyncio.run(processor.process_image_batch_results(output, IMAGE_KEY))
+
+    assert result == {"total": 3, "sent": 2, "context_s3_key": IMAGE_KEY}
+    by_title = {c["title"]: c for c in env.posted[-1]}
+    assert set(by_title) == {"이미지로채움", "이미지실패"}
+
+    filled = by_title["이미지로채움"]
+    assert filled["activity_kind"] is ActivityKindEnum.HACKATHON
+    assert filled["application_end_at"] == date(2099, 3, 1)
+    assert filled["category"] == [CategoryEnum.DESIGN]
+    # 이미지 응답의 null이 텍스트 단계 값을 덮어쓰지 않음
+    assert filled["is_team"] is True
+    assert filled["summary"] == "요약1"
+    assert filled["urls"][0]["type"] == "SOURCE_ORIGINAL"
+
+    # check_valid_activity_after_image를 적용하지 않으므로 마감일 없이도 전송
+    fallback = by_title["이미지실패"]
+    assert fallback["application_end_at"] is None
+    assert fallback["category"] == [CategoryEnum.ETC]
+
+    again = asyncio.run(processor.process_image_batch_results(output, IMAGE_KEY))
+    assert again["skipped"] == "already_processed"
+
+
+# ---------- 웹훅 라우트별 진입점 ----------
+
+
+def test_process_completed_batch_routing(env, monkeypatch):
+    calls = []
+
+    async def fake_text(lines, key):
+        calls.append(("text", key, len(lines)))
+        return {"ok": "text"}
+
+    async def fake_image(lines, key):
+        calls.append(("image", key, len(lines)))
+        return {"ok": "image"}
+
+    monkeypatch.setitem(processor._PROCESSORS, "text", fake_text)
+    monkeypatch.setitem(processor._PROCESSORS, "image", fake_image)
+
+    output = jsonl([ok_line("uos-0", FULL)])
+    env.add_batch(
+        "b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, output
+    )
+    env.add_batch("b-old", {"context_s3_key": TEXT_KEY}, output)
+    env.add_batch(
+        "b-image", {"request_type": "image", "context_s3_key": IMAGE_KEY}, output
+    )
+    env.add_batch("b-failed", {"request_type": "text"}, "", status="failed")
+    env.add_batch("b-nokey", {"request_type": "text"}, output)
+
+    run = lambda batch_id, kind: asyncio.run(
+        processor.process_completed_batch(batch_id, kind)
+    )
+    assert run("b-text", "image") is None
+    assert run("b-image", "text") is None
+    assert run("b-text", "text") == {"ok": "text"}
+    assert run("b-old", "text") == {"ok": "text"}  # request_type 없는 이전 배치
+    assert run("b-image", "image") == {"ok": "image"}
+    assert run("b-failed", "text") is None
+    with pytest.raises(RuntimeError, match="context_s3_key"):
+        run("b-nokey", "text")
+
+    assert calls == [
+        ("text", TEXT_KEY, 1),
+        ("text", TEXT_KEY, 1),
+        ("image", IMAGE_KEY, 1),
+    ]
+
+
+# ---------- 웹훅 엔드포인트 등록 ----------
+
+
+class FakeWebhooks:
+    def __init__(self, endpoints=None, fail=False):
+        self.endpoints = endpoints or []
+        self.calls = []
+        self.fail = fail
+
+    def list(self):
+        async def gen():
+            if self.fail:
+                raise RuntimeError("api error")
+            for endpoint in self.endpoints:
+                yield endpoint
+
+        return gen()
+
+    async def create(self, **kwargs):
+        self.calls.append(("create", kwargs))
+        return SimpleNamespace(id="we_new", **kwargs)
+
+    async def update(self, endpoint_id, **kwargs):
+        self.calls.append(("update", endpoint_id, kwargs))
+
+
+@pytest.fixture
+def gateway(monkeypatch):
+    base = "https://abc.execute-api.ap-northeast-2.amazonaws.com/prod/"
+    monkeypatch.setattr(settings, "LAMBDA_API_GATEWAY_URL", base)
+    return base.rstrip("/")
+
+
+def _use_webhooks(monkeypatch, webhooks):
+    monkeypatch.setattr(batch_webhooks, "client", SimpleNamespace(webhooks=webhooks))
+
+
+def test_ensure_batch_webhook_without_url(monkeypatch):
+    monkeypatch.setattr(settings, "LAMBDA_API_GATEWAY_URL", None)
+    webhooks = FakeWebhooks()
+    _use_webhooks(monkeypatch, webhooks)
+    assert asyncio.run(batch_webhooks.ensure_batch_webhook("text")) is None
+    assert webhooks.calls == []
+
+
+def test_ensure_batch_webhook_creates(monkeypatch, gateway):
+    webhooks = FakeWebhooks()
+    _use_webhooks(monkeypatch, webhooks)
+    assert asyncio.run(batch_webhooks.ensure_batch_webhook("image")) == "we_new"
+    _, kwargs = webhooks.calls[0]
+    assert kwargs["url"] == gateway + "/webhook/openai/images"
+    assert kwargs["event_types"] == batch_webhooks.BATCH_WEBHOOK_EVENTS
+
+
+def test_ensure_batch_webhook_existing(monkeypatch, gateway):
+    complete = SimpleNamespace(
+        id="we_text",
+        url=gateway + "/webhook/openai/text/",
+        event_types=batch_webhooks.BATCH_WEBHOOK_EVENTS,
+    )
+    partial = SimpleNamespace(
+        id="we_image",
+        url=gateway + "/webhook/openai/images",
+        event_types=["batch.completed"],
+    )
+    webhooks = FakeWebhooks([complete, partial])
+    _use_webhooks(monkeypatch, webhooks)
+
+    assert asyncio.run(batch_webhooks.ensure_batch_webhook("text")) == "we_text"
+    assert webhooks.calls == []
+    assert asyncio.run(batch_webhooks.ensure_batch_webhook("image")) == "we_image"
+    assert webhooks.calls[0][0] == "update"
+    assert set(webhooks.calls[0][2]["event_types"]) == set(
+        batch_webhooks.BATCH_WEBHOOK_EVENTS
+    )
+
+
+def test_ensure_batch_webhook_swallows_errors(monkeypatch, gateway):
+    _use_webhooks(monkeypatch, FakeWebhooks(fail=True))
+    assert asyncio.run(batch_webhooks.ensure_batch_webhook("text")) is None

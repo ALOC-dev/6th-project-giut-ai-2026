@@ -6,7 +6,7 @@ import logging
 
 from botocore.exceptions import ClientError
 
-from src.config import settings
+from src.config.settings import settings
 from src.storage.s3 import s3_client
 
 logger = logging.getLogger(__name__)
