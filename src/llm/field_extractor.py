@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import logging
-from urllib.parse import urlparse
 
 from openai import BadRequestError
 import requests
@@ -15,9 +14,8 @@ from llm.prompts import (
     FIELDS_DESCRIPTION,
     CONTEST_TEXT_PROMPT,
     CONTEST_IMAGE_PROMPT,
-    UOS_TEXT_PROMPT,
-    UOS_IMAGE_PROMPT,
 )
+from sources import find_source_by_url
 from utils.image import to_base64_data_url
 from utils.log_handler import write_gpt_usage_log
 
@@ -35,11 +33,11 @@ async def extract_fields_from_text(
     source_url: str,
     keys: list[str] = FIELDS_DESCRIPTION.keys(),
 ) -> dict:
-    hostname = urlparse(source_url).hostname or ""
-    if hostname == "uos.ac.kr" or hostname.endswith(".uos.ac.kr"):
-        # 시립대(uos.ac.kr) 공지는 전용 프롬프트 사용
-        prompt = UOS_TEXT_PROMPT
-        prompt_cache_key = settings.UOS_TEXT_CACHE_KEY
+    # 등록된 수집 사이트면 사이트 전용 프롬프트 사용 (예: 시립대 공지)
+    source = find_source_by_url(source_url)
+    if source:
+        prompt = source.text_prompt
+        prompt_cache_key = source.text_cache_key
     else:
         prompt = CONTEST_TEXT_PROMPT
         prompt_cache_key = settings.TEXT_CACHE_KEY
@@ -92,11 +90,11 @@ async def extract_fields_from_images(
     source_url: str,
     keys: list[str] = FIELDS_DESCRIPTION.keys(),
 ) -> dict:
-    hostname = urlparse(source_url).hostname or ""
-    if hostname == "uos.ac.kr" or hostname.endswith(".uos.ac.kr"):
-        # 시립대(uos.ac.kr) 공지는 전용 프롬프트 사용
-        prompt = UOS_IMAGE_PROMPT
-        prompt_cache_key = settings.UOS_IMAGE_CACHE_KEY
+    # 등록된 수집 사이트면 사이트 전용 프롬프트 사용 (예: 시립대 공지)
+    source = find_source_by_url(source_url)
+    if source:
+        prompt = source.image_prompt
+        prompt_cache_key = source.image_cache_key
     else:
         prompt = CONTEST_IMAGE_PROMPT
         prompt_cache_key = settings.IMAGE_CACHE_KEY

@@ -39,7 +39,7 @@ from storage.batch_context import (
     load_batch_context,
     save_batch_context,
 )
-from storage.collector_state import save_contest_korea_state
+from storage.collector_state import save_collector_state
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +215,7 @@ def merge_batch_results(
                         custom_id,
                         image_urls,
                         missing_keys,
-                        is_uos=context.get("source") == "uos",
+                        source_name=context["source"],
                     )
                 )
                 image_contexts[custom_id] = {
@@ -294,6 +294,15 @@ async def submit_image_batch(
     return batch.id, context_s3_key
 
 
+def _source_states(document: dict) -> dict:
+    """컨텍스트 문서의 사이트별 수집 상태 (사이트별 구조 이전에 제출된 문서의 last_str_nos도 지원)"""
+    if "source_states" in document:
+        return document["source_states"] or {}
+    if document.get("last_str_nos"):
+        return {"contest_korea": document["last_str_nos"]}
+    return {}
+
+
 async def _mark_processed(context_s3_key: str, document: dict) -> None:
     """웹훅 중복 수신 시 다시 처리하지 않도록 컨텍스트 문서에 처리 완료 시각 기록"""
     document["processed_at"] = datetime.now(settings.TIMEZONE)
@@ -309,7 +318,7 @@ async def process_batch_results(
     context_s3_key: 배치 metadata의 context_s3_key
 
     이미지 배치 제출과 백엔드 전송이 성공하면(또는 보낼 공모전이 없으면)
-    컨텍스트의 last_str_nos를 수집 상태로 저장하고 처리 완료로 표시
+    컨텍스트의 source_states를 수집 상태로 저장하고 처리 완료로 표시
     실패 시 예외를 그대로 전파하며 수집 상태는 갱신하지 않음 (다음 수집에서 재시도)
     이미 처리 완료된 컨텍스트면 아무것도 하지 않음 (웹훅 중복 수신 대비)
 
@@ -352,8 +361,9 @@ async def process_batch_results(
             len(image_lines),
         )
 
-    if document.get("last_str_nos"):
-        await asyncio.to_thread(save_contest_korea_state, document["last_str_nos"])
+    source_states = _source_states(document)
+    if source_states:
+        await asyncio.to_thread(save_collector_state, source_states)
     await _mark_processed(context_s3_key, document)
 
     return {

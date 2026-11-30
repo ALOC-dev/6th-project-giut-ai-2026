@@ -120,7 +120,7 @@ class FakeEnv:
         monkeypatch.setattr(processor, "load_batch_context", self.load)
         monkeypatch.setattr(processor, "post_competition", post)
         monkeypatch.setattr(
-            processor, "save_contest_korea_state", self.state_saves.append
+            processor, "save_collector_state", self.state_saves.append
         )
         monkeypatch.setattr(processor, "ensure_batch_webhook", ensure)
 
@@ -286,7 +286,9 @@ def _text_document(contexts: dict) -> dict:
     return {
         "window_start": "2026-11-29T00:00:00+09:00",
         "window_end": "2026-11-29T12:00:00+09:00",
-        "last_str_nos": {"contest": 202611290001, "activity": 202611290002},
+        "source_states": {
+            "contest_korea": {"contest": 202611290001, "activity": 202611290002}
+        },
         "batch_id": "batch-text",
         "input_file_id": "file-text",
         "contexts": contexts,
@@ -309,7 +311,7 @@ def test_process_batch_results_submits_image_batch_and_posts(env):
     assert result["sent"] == 1 and result["image_requests"] == 1
     assert result["image_context_s3_key"] == IMAGE_KEY
     assert [[c["title"] for c in batch] for batch in env.posted] == [["바로전송"]]
-    assert env.state_saves == [env.store[TEXT_KEY]["last_str_nos"]]
+    assert env.state_saves == [env.store[TEXT_KEY]["source_states"]]
     assert env.webhooks_ensured == ["image"]
 
     metadata = env.created_batches[0]["metadata"]
@@ -321,6 +323,18 @@ def test_process_batch_results_submits_image_batch_and_posts(env):
     assert image_document["text_context_key"] == TEXT_KEY
     assert image_document["contexts"]["uos-1"]["keys"] == ["is_team"]
     assert env.store[TEXT_KEY]["processed_at"]
+
+
+def test_process_batch_results_saves_legacy_last_str_nos(env):
+    # 사이트별 구조 이전에 제출된 컨텍스트 문서도 콘테스트코리아 상태로 저장
+    document = _text_document({"uos-0": uos_context("바로전송")})
+    legacy = document.pop("source_states")["contest_korea"]
+    document["last_str_nos"] = legacy
+    env.store[TEXT_KEY] = document
+
+    asyncio.run(processor.process_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY))
+
+    assert env.state_saves == [{"contest_korea": legacy}]
 
 
 def test_process_batch_results_is_idempotent(env):
