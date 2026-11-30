@@ -10,6 +10,7 @@ from llm import batch_webhooks
 from llm.dto import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
 from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
 from services import batch_result_processor as processor
+from services import batch_submitter as submitter
 from storage.batch_context import _json_default
 
 TEXT_KEY = "batch_contexts/20261129T1200.json"
@@ -113,16 +114,17 @@ class FakeEnv:
                 raise env.post_error
             env.posted.append(competitions)
 
-        monkeypatch.setattr(
-            processor, "client", SimpleNamespace(files=Files(), batches=Batches())
-        )
-        monkeypatch.setattr(processor, "save_batch_context", self.save)
+        fake_client = SimpleNamespace(files=Files(), batches=Batches())
+        # 결과 처리(processor)와 이미지 배치 제출(submitter) 양쪽에서 사용
+        for module in (processor, submitter):
+            monkeypatch.setattr(module, "client", fake_client)
+            monkeypatch.setattr(module, "save_batch_context", self.save)
         monkeypatch.setattr(processor, "load_batch_context", self.load)
         monkeypatch.setattr(processor, "post_competition", post)
         monkeypatch.setattr(
             processor, "save_collector_state", self.state_saves.append
         )
-        monkeypatch.setattr(processor, "ensure_batch_webhook", ensure)
+        monkeypatch.setattr(submitter, "ensure_batch_webhook", ensure)
 
     def save(self, key, document):
         # 실제 S3 저장과 같은 JSON 직렬화를 거쳐 Enum·날짜가 문자열이 되도록 함

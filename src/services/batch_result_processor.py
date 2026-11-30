@@ -19,7 +19,7 @@ from pydantic import ValidationError
 from api.dto import CompetitionBatchRequest
 from services.backend_client import post_competition
 from config.settings import settings
-from llm.batch_webhooks import BatchRequestType, ensure_batch_webhook
+from llm.batch_webhooks import BatchRequestType
 from llm.dto import (
     ActivityKindEnum,
     CategoryEnum,
@@ -28,16 +28,8 @@ from llm.dto import (
 )
 from llm.openai_client import client
 from llm.prompts import FIELDS_DESCRIPTION
-from services.batch_submitter import (
-    BATCH_COMPLETION_WINDOW,
-    BATCH_ENDPOINT,
-    image_request_line,
-)
-from storage.batch_context import (
-    image_batch_context_key,
-    load_batch_context,
-    save_batch_context,
-)
+from services.batch_submitter import image_request_line, submit_image_batch
+from storage.batch_context import load_batch_context, save_batch_context
 from storage.collector_state import save_collector_state
 
 logger = logging.getLogger(__name__)
@@ -235,62 +227,6 @@ def merge_batch_results(
             logger.exception("배치 결과 후처리 실패: %s %s", custom_id, source_url)
 
     return competitions, image_contexts, image_lines
-
-
-async def submit_image_batch(
-    text_document: dict,
-    text_context_key: str,
-    image_contexts: dict[str, dict],
-    image_lines: list[dict],
-) -> tuple[str, str]:
-    """이미지 필드 추출 요청을 배치로 제출하고 결과 처리에 필요한 컨텍스트를 S3에 저장
-
-    S3 컨텍스트 문서({텍스트 컨텍스트 키}_image.json) 구성:
-        window_start, window_end: 수집 구간 (텍스트 배치와 동일)
-        text_context_key: 짝이 되는 텍스트 배치 컨텍스트 키
-        batch_id, input_file_id: 제출한 이미지 배치 정보
-        contexts: custom_id별
-            fields: 텍스트 단계까지 합쳐진 CompetitionBatchRequest 필드
-            keys: 이미지에서 추출을 요청한 비어 있는 필드
-
-    반환값: (batch_id, 이미지 컨텍스트 키)
-    """
-    context_s3_key = image_batch_context_key(text_context_key)
-    document = {
-        "window_start": text_document.get("window_start"),
-        "window_end": text_document.get("window_end"),
-        "text_context_key": text_context_key,
-        "batch_id": None,
-        "input_file_id": None,
-        "contexts": image_contexts,
-    }
-
-    jsonl = "\n".join(json.dumps(line, ensure_ascii=False) for line in image_lines)
-    input_file = await client.files.create(
-        file=("image_extraction_batch.jsonl", jsonl.encode("utf-8")),
-        purpose="batch",
-    )
-    document["input_file_id"] = input_file.id
-    # 배치 완료 전에 결과 처리 단계가 컨텍스트를 읽을 수 있도록 배치 생성 전에 먼저 저장
-    await asyncio.to_thread(save_batch_context, context_s3_key, document)
-
-    await ensure_batch_webhook("image")
-    batch = await client.batches.create(
-        input_file_id=input_file.id,
-        endpoint=BATCH_ENDPOINT,
-        completion_window=BATCH_COMPLETION_WINDOW,
-        metadata={
-            # 웹훅은 모든 배치 이벤트를 받으므로 수신 측에서 이 값으로 종류를 구분
-            "request_type": "image",
-            "window_start": str(document["window_start"]),
-            "window_end": str(document["window_end"]),
-            "context_s3_key": context_s3_key,
-        },
-    )
-    document["batch_id"] = batch.id
-    await asyncio.to_thread(save_batch_context, context_s3_key, document)
-    logger.info("이미지 배치 제출 완료: %s (요청 %d건)", batch.id, len(image_lines))
-    return batch.id, context_s3_key
 
 
 def _source_states(document: dict) -> dict:

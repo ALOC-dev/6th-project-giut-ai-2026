@@ -1,5 +1,7 @@
-"""등록된 수집 사이트를 파싱한 후 텍스트 필드 추출 요청을 OpenAI Batch API로 제출
+"""필드 추출 요청(텍스트/이미지)을 OpenAI Batch API로 제출
 
+- 텍스트: 등록된 수집 사이트 파싱 후 제출 (정기 수집 진입점)
+- 이미지: 텍스트 결과 처리 후 비어 있는 필드가 남은 페이지만 제출 (batch_result_processor에서 호출)
 - 사이트별 수집/요청 생성은 sources/, 여기서는 공통 흐름만 처리
 - 결과 처리(batch_result_processor)에 필요한 페이지 정보는 custom_id별로 S3에 저장
 - S3 키는 배치 metadata의 context_s3_key에 기록
@@ -13,12 +15,16 @@ import logging
 from openai.lib._parsing._completions import type_to_response_format_param
 
 from config.settings import settings
-from llm.batch_webhooks import ensure_batch_webhook
+from llm.batch_webhooks import BatchRequestType, ensure_batch_webhook
 from llm.dto import ExtractedFields
 from llm.openai_client import client
 from llm.prompts import FIELDS_DESCRIPTION
 from sources import SOURCES, get_source
-from storage.batch_context import batch_context_key, save_batch_context
+from storage.batch_context import (
+    batch_context_key,
+    image_batch_context_key,
+    save_batch_context,
+)
 from storage.collector_state import load_collector_state
 
 logger = logging.getLogger(__name__)
@@ -32,42 +38,37 @@ COLLECT_INTERVAL = timedelta(hours=12)  # EventBridge가 서울 기준 00시, 12
 def text_request_line(
     custom_id: str, page_text: str, keys: list[str], source_name: str
 ) -> dict:
-    """extract_fields_from_text와 동일한 요청 본문을 Batch API 입력 한 줄 형식으로 생성"""
-    source = get_source(source_name)
+    """텍스트 필드 추출 요청 1건을 Batch API 입력 한 줄 형식으로 생성"""
     return _request_line(
-        custom_id,
-        source.text_prompt,
-        [{"type": "text", "text": page_text}],
-        keys,
-        source.text_cache_key,
+        custom_id, "text", source_name, [{"type": "text", "text": page_text}], keys
     )
 
 
 def image_request_line(
     custom_id: str, image_urls: list[str], keys: list[str], source_name: str
 ) -> dict:
-    """extract_fields_from_images와 동일한 요청 본문을 Batch API 입력 한 줄 형식으로 생성
+    """이미지 필드 추출 요청 1건을 Batch API 입력 한 줄 형식으로 생성
 
     배치에서는 이미지 로드 실패 시 Base64 재요청을 할 수 없으므로 URL만 전달
     """
-    source = get_source(source_name)
     return _request_line(
         custom_id,
-        source.image_prompt,
+        "image",
+        source_name,
         [{"type": "image_url", "image_url": {"url": url}} for url in image_urls],
         keys,
-        source.image_cache_key,
     )
 
 
 def _request_line(
     custom_id: str,
-    prompt: str,
+    request_type: BatchRequestType,
+    source_name: str,
     user_content: list[dict],
     keys: list[str],
-    prompt_cache_key: str | None,
 ) -> dict:
-    """기본 프롬프트에 추출할 키 설명을 붙여 Batch API 입력 한 줄 생성"""
+    """사이트의 프롬프트에 추출할 키 설명을 붙여 Batch API 입력 한 줄 생성"""
+    prompt, prompt_cache_key = get_source(source_name).prompts.get(request_type)
     prompt += "\n".join(FIELDS_DESCRIPTION[key] for key in keys)
 
     body = {
@@ -92,6 +93,86 @@ def _request_line(
         "url": BATCH_ENDPOINT,
         "body": body,
     }
+
+
+def _iso(value: datetime | str | None) -> str:
+    return value.isoformat() if isinstance(value, datetime) else str(value)
+
+
+async def _submit_batch(
+    request_type: BatchRequestType,
+    lines: list[dict],
+    context_s3_key: str,
+    document: dict,
+) -> str:
+    """요청 줄을 업로드해 배치를 생성하고, 배치 정보를 기록한 컨텍스트 문서를 S3에 저장
+
+    document: window_start, window_end, contexts를 포함한 컨텍스트 문서 (input_file_id, batch_id 기록됨)
+    반환값: batch_id
+    """
+    jsonl = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
+    input_file = await client.files.create(
+        file=(f"{request_type}_extraction_batch.jsonl", jsonl.encode("utf-8")),
+        purpose="batch",
+    )
+    document["input_file_id"] = input_file.id
+    # 배치 완료 전에 결과 처리 단계가 컨텍스트를 읽을 수 있도록 배치 생성 전에 먼저 저장
+    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+
+    await ensure_batch_webhook(request_type)
+    batch = await client.batches.create(
+        input_file_id=input_file.id,
+        endpoint=BATCH_ENDPOINT,
+        completion_window=BATCH_COMPLETION_WINDOW,
+        metadata={
+            # 웹훅은 모든 배치 이벤트를 받으므로 수신 측에서 이 값으로 종류를 구분
+            "request_type": request_type,
+            "window_start": _iso(document.get("window_start")),
+            "window_end": _iso(document.get("window_end")),
+            "context_s3_key": context_s3_key,
+        },
+    )
+    document["batch_id"] = batch.id
+    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    logger.info(
+        "%s 배치 제출 완료: %s (요청 %d건, 페이지 %d건)",
+        request_type,
+        batch.id,
+        len(lines),
+        len(document.get("contexts", {})),
+    )
+    return batch.id
+
+
+async def submit_image_batch(
+    text_document: dict,
+    text_context_key: str,
+    image_contexts: dict[str, dict],
+    image_lines: list[dict],
+) -> tuple[str, str]:
+    """텍스트 단계에서 비어 있는 필드를 이미지에서 추출하도록 배치 제출
+
+    S3 컨텍스트 문서({텍스트 컨텍스트 키}_image.json) 구성:
+        window_start, window_end: 수집 구간 (텍스트 배치와 동일)
+        text_context_key: 짝이 되는 텍스트 배치 컨텍스트 키
+        batch_id, input_file_id: 제출한 이미지 배치 정보
+        contexts: custom_id별
+            fields: 텍스트 단계까지 합쳐진 CompetitionBatchRequest 필드
+            keys: 이미지에서 추출을 요청한 비어 있는 필드
+
+    반환값: (batch_id, 이미지 컨텍스트 키)
+    """
+    context_s3_key = image_batch_context_key(text_context_key)
+    document = {
+        "window_start": text_document.get("window_start"),
+        "window_end": text_document.get("window_end"),
+        "text_context_key": text_context_key,
+        "batch_id": None,
+        "input_file_id": None,
+        "contexts": image_contexts,
+    }
+    batch_id = await _submit_batch("image", image_lines, context_s3_key, document)
+    return batch_id, context_s3_key
 
 
 async def _collect_all(
@@ -181,40 +262,11 @@ async def submit_extraction_batch(run_at: datetime) -> dict:
         "contexts": contexts,
     }
 
-    if not lines:
-        logger.info("배치로 보낼 텍스트 추출 요청이 없음 (페이지 %d건)", len(contexts))
+    if lines:
+        await _submit_batch("text", lines, context_s3_key, document)
     else:
-        jsonl = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
-        input_file = await client.files.create(
-            file=("extraction_batch.jsonl", jsonl.encode("utf-8")),
-            purpose="batch",
-        )
-        document["input_file_id"] = input_file.id
-        # 배치 완료 전에 결과 처리 단계가 컨텍스트를 읽을 수 있도록 배치 생성 전에 먼저 저장
+        logger.info("배치로 보낼 텍스트 추출 요청이 없음 (페이지 %d건)", len(contexts))
         await asyncio.to_thread(save_batch_context, context_s3_key, document)
-
-        await ensure_batch_webhook("text")
-        batch = await client.batches.create(
-            input_file_id=input_file.id,
-            endpoint=BATCH_ENDPOINT,
-            completion_window=BATCH_COMPLETION_WINDOW,
-            metadata={
-                # 웹훅은 모든 배치 이벤트를 받으므로 수신 측에서 이 값으로 종류를 구분
-                "request_type": "text",
-                "window_start": start.isoformat(),
-                "window_end": end.isoformat(),
-                "context_s3_key": context_s3_key,
-            },
-        )
-        document["batch_id"] = batch.id
-        logger.info(
-            "배치 제출 완료: %s (요청 %d건, 페이지 %d건)",
-            batch.id,
-            len(lines),
-            len(contexts),
-        )
-
-    await asyncio.to_thread(save_batch_context, context_s3_key, document)
     logger.info(
         "배치 컨텍스트 저장 완료: s3://%s/%s",
         settings.BATCH_CONTEXT_S3_BUCKET,
