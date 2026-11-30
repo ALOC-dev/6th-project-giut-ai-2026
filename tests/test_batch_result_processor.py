@@ -80,6 +80,7 @@ class FakeEnv:
         self.store: dict[str, dict] = {}
         self.posted: list[list[dict]] = []
         self.state_saves: list[dict] = []
+        self.usage_logs: list[dict] = []
         self.webhooks_ensured: list[str] = []
         self.created_batches: list[dict] = []
         self.uploaded: list[str] = []
@@ -125,6 +126,11 @@ class FakeEnv:
             processor, "save_collector_state", self.state_saves.append
         )
         monkeypatch.setattr(submitter, "ensure_batch_webhook", ensure)
+        monkeypatch.setattr(
+            processor,
+            "write_gpt_usage_log",
+            lambda usage, **kwargs: self.usage_logs.append({"usage": usage, **kwargs}),
+        )
 
     def save(self, key, document):
         # 실제 S3 저장과 같은 JSON 직렬화를 거쳐 Enum·날짜가 문자열이 되도록 함
@@ -141,6 +147,7 @@ class FakeEnv:
             metadata=metadata,
             output_file_id=f"out-{batch_id}",
             error_file_id=None,
+            created_at=1764370800,
         )
 
 
@@ -445,11 +452,11 @@ def test_process_image_batch_results(env):
 def test_process_completed_batch_routing(env, monkeypatch):
     calls = []
 
-    async def fake_text(lines, key):
+    async def fake_text(lines, key, batch_created_at):
         calls.append(("text", key, len(lines)))
         return {"ok": "text"}
 
-    async def fake_image(lines, key):
+    async def fake_image(lines, key, batch_created_at):
         calls.append(("image", key, len(lines)))
         return {"ok": "image"}
 
@@ -484,6 +491,78 @@ def test_process_completed_batch_routing(env, monkeypatch):
         ("text", TEXT_KEY, 1),
         ("image", IMAGE_KEY, 1),
     ]
+
+
+# ---------- 배치 사용량 기록 ----------
+
+
+def test_log_batch_usage():
+    records = []
+    usage = {
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 800},
+        "completion_tokens_details": {"reasoning_tokens": 20},
+    }
+    success = ok_line("uos-0", FULL)
+    success["response"]["body"].update(
+        usage=usage, model="gpt-test-snapshot", created=1764370900
+    )
+    failed = {
+        "custom_id": "uos-1",
+        "response": {
+            "status_code": 400,
+            "body": {"error": {"code": "invalid_request_error"}},
+        },
+        "error": None,
+    }
+    expired = {
+        "custom_id": "uos-2",
+        "response": None,
+        "error": {"code": "batch_expired", "message": "..."},
+    }
+
+    original = processor.write_gpt_usage_log
+    processor.write_gpt_usage_log = lambda usage, **kw: records.append((usage, kw))
+    try:
+        processor.log_batch_usage(
+            [success, failed, expired],
+            {"uos-0": uos_context("a"), "uos-1": uos_context("b")},
+            "text",
+            "batch-1",
+            1764370800,
+        )
+    finally:
+        processor.write_gpt_usage_log = original
+
+    (ok_usage, ok_kw), (_, failed_kw), (none_usage, expired_kw) = records
+    assert ok_usage.prompt_tokens_details.cached_tokens == 800
+    assert ok_kw["status"] == "success" and ok_kw["error_type"] is None
+    assert ok_kw["model"] == "gpt-test-snapshot"
+    assert ok_kw["batch_id"] == "batch-1" and ok_kw["custom_id"] == "uos-0"
+    assert ok_kw["source_url"] == "https://www.uos.ac.kr/a"
+    assert (ok_kw["ended_at"] - ok_kw["started_at"]).total_seconds() == 100
+    assert failed_kw["error_type"] == "invalid_request_error"
+    assert none_usage is None and expired_kw["error_type"] == "batch_expired"
+    assert expired_kw["source_url"] is None and expired_kw["ended_at"] is None
+
+
+def test_usage_logged_once_after_processing(env):
+    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
+    output = jsonl([ok_line("uos-0", FULL)])
+
+    env.post_error = RuntimeError("backend down")
+    with pytest.raises(RuntimeError):
+        asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+    assert env.usage_logs == []  # 실패 시 기록하지 않음 (재처리 때 중복 방지)
+
+    env.post_error = None
+    asyncio.run(processor.process_batch_results(output, TEXT_KEY, 1764370800))
+    asyncio.run(processor.process_batch_results(output, TEXT_KEY, 1764370800))
+
+    assert [log["custom_id"] for log in env.usage_logs] == ["uos-0"]
+    assert env.usage_logs[0]["batch_id"] == "batch-text"
 
 
 # ---------- 웹훅 엔드포인트 등록 ----------

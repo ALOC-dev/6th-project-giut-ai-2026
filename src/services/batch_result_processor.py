@@ -14,6 +14,7 @@ import json
 import logging
 from typing import Any, Iterable
 
+from openai.types import CompletionUsage
 from pydantic import ValidationError
 
 from api.dto import CompetitionBatchRequest
@@ -31,6 +32,7 @@ from llm.prompts import FIELDS_DESCRIPTION
 from services.batch_submitter import image_request_line, submit_image_batch
 from storage.batch_context import load_batch_context, save_batch_context
 from storage.collector_state import save_collector_state
+from utils.log_handler import write_gpt_usage_log
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +58,61 @@ def _iter_output_lines(batch_output: str | Iterable[dict]) -> Iterable[dict]:
         yield from batch_output
 
 
+def _from_timestamp(value: int | None) -> datetime | None:
+    return datetime.fromtimestamp(value, settings.TIMEZONE) if value else None
+
+
+def _line_error_type(line: dict) -> str | None:
+    """실패한 응답 줄의 에러 코드 (성공이면 None)"""
+    if line.get("error"):
+        return (line["error"] or {}).get("code") or "batch_error"
+    response = line.get("response") or {}
+    status_code = response.get("status_code")
+    if status_code != 200:
+        body = response.get("body") or {}
+        return (body.get("error") or {}).get("code") or f"http_{status_code}"
+    return None
+
+
+def log_batch_usage(
+    batch_output: str | Iterable[dict],
+    contexts: dict[str, dict],
+    request_type: BatchRequestType,
+    batch_id: str | None,
+    batch_created_at: int | None = None,
+) -> None:
+    """배치 출력 줄별 토큰 사용량을 GPT 사용량 로그에 기록 (S3 업로드는 flush_logs()에서 수행)
+
+    - started_at: 배치 생성 시각, ended_at: 응답 생성 시각(body.created)
+    - 기록 실패는 결과 처리에 영향을 주지 않도록 로그만 남김
+    """
+    started_at = _from_timestamp(batch_created_at)
+    for line in _iter_output_lines(batch_output):
+        try:
+            custom_id = line.get("custom_id")
+            body = (line.get("response") or {}).get("body") or {}
+            usage = body.get("usage")
+            error_type = _line_error_type(line)
+            write_gpt_usage_log(
+                CompletionUsage.model_validate(usage) if usage else None,
+                source_url=(contexts.get(custom_id) or {}).get("source_url"),
+                request_type=request_type,
+                model=body.get("model") or settings.OPENAI_MODEL,
+                started_at=started_at,
+                ended_at=_from_timestamp(body.get("created")),
+                status="error" if error_type else "success",
+                error_type=error_type,
+                batch_id=batch_id,
+                custom_id=custom_id,
+            )
+        except Exception:
+            logger.exception("배치 사용량 기록 실패: %s", line.get("custom_id"))
+
+
 def _parse_response_line(line: dict, keys: list[str]) -> dict:
     """배치 출력 한 줄에서 구조화 응답을 꺼내 SelectedExtractedFields로 검증
 
-    반환값의 Enum·날짜는 extract_fields_from_text와 같이 파이썬 객체로 변환됨
+    반환값의 Enum·날짜는 파이썬 객체로 변환됨
     """
     if line.get("error"):
         raise BatchResponseError(f"배치 요청 실패: {line['error']}")
@@ -245,12 +298,15 @@ async def _mark_processed(context_s3_key: str, document: dict) -> None:
 
 
 async def process_batch_results(
-    batch_output: str | Iterable[dict], context_s3_key: str
+    batch_output: str | Iterable[dict],
+    context_s3_key: str,
+    batch_created_at: int | None = None,
 ) -> dict:
     """텍스트 배치 응답을 컨텍스트와 합쳐 이미지 배치 제출 및 백엔드 전송
 
     batch_output: 배치 출력 파일 내용(JSONL 문자열) 또는 줄 단위 dict 목록
     context_s3_key: 배치 metadata의 context_s3_key
+    batch_created_at: 배치 생성 시각(unix 초, 사용량 로그용)
 
     이미지 배치 제출과 백엔드 전송이 성공하면(또는 보낼 공모전이 없으면)
     컨텍스트의 source_states를 수집 상태로 저장하고 처리 완료로 표시
@@ -299,6 +355,10 @@ async def process_batch_results(
     source_states = _source_states(document)
     if source_states:
         await asyncio.to_thread(save_collector_state, source_states)
+    # 재처리 시 중복 기록되지 않도록 처리가 끝난 뒤에 기록
+    log_batch_usage(
+        batch_output, contexts, "text", document.get("batch_id"), batch_created_at
+    )
     await _mark_processed(context_s3_key, document)
 
     return {
@@ -375,12 +435,15 @@ def merge_image_batch_results(
 
 
 async def process_image_batch_results(
-    batch_output: str | Iterable[dict], context_s3_key: str
+    batch_output: str | Iterable[dict],
+    context_s3_key: str,
+    batch_created_at: int | None = None,
 ) -> dict:
     """이미지 배치 응답을 이미지 컨텍스트와 합쳐 백엔드로 전송
 
     batch_output: 배치 출력 파일 내용(JSONL 문자열) 또는 줄 단위 dict 목록
     context_s3_key: 이미지 배치 metadata의 context_s3_key
+    batch_created_at: 배치 생성 시각(unix 초, 사용량 로그용)
     이미 처리 완료된 컨텍스트면 아무것도 하지 않음 (웹훅 중복 수신 대비)
 
     반환값: total(이미지 요청 페이지 수), sent(전송 건수), context_s3_key
@@ -402,6 +465,9 @@ async def process_image_batch_results(
         )
     else:
         logger.info("이미지 단계에서 전송할 공모전이 없음 (페이지 %d건)", len(contexts))
+    log_batch_usage(
+        batch_output, contexts, "image", document.get("batch_id"), batch_created_at
+    )
     await _mark_processed(context_s3_key, document)
 
     return {
@@ -451,4 +517,4 @@ async def process_completed_batch(
             content = await client.files.content(file_id)
             lines.extend(_iter_output_lines(content.text))
 
-    return await _PROCESSORS[request_type](lines, context_s3_key)
+    return await _PROCESSORS[request_type](lines, context_s3_key, batch.created_at)

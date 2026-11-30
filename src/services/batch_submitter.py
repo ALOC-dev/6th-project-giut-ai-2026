@@ -17,7 +17,7 @@ from openai.lib._parsing._completions import type_to_response_format_param
 from config.settings import settings
 from llm.batch_webhooks import BatchRequestType, ensure_batch_webhook
 from llm.dto import ExtractedFields
-from llm.openai_client import client
+from llm.openai_client import EXTRACTION_REQUEST_PARAMS, client
 from llm.prompts import FIELDS_DESCRIPTION
 from sources import SOURCES, get_source
 from storage.batch_context import (
@@ -72,7 +72,7 @@ def _request_line(
     prompt += "\n".join(FIELDS_DESCRIPTION[key] for key in keys)
 
     body = {
-        "model": settings.OPENAI_MODEL,
+        **EXTRACTION_REQUEST_PARAMS,
         "messages": [
             {"role": "developer", "content": [{"type": "text", "text": prompt}]},
             {"role": "user", "content": user_content},
@@ -81,8 +81,6 @@ def _request_line(
         "response_format": type_to_response_format_param(
             ExtractedFields.select_fields(keys)
         ),
-        "store": False,
-        "reasoning_effort": "low",
     }
     if prompt_cache_key:
         body["prompt_cache_key"] = prompt_cache_key

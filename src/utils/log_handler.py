@@ -82,49 +82,56 @@ def flush_logs() -> None:
 def write_gpt_usage_log(
     usage: CompletionUsage | None,
     *,
-    source_url: str,
+    source_url: str | None,
     request_type: Literal["text", "image"],
-    # run_id: str,
     model: str = settings.OPENAI_MODEL,
-    started_at: datetime,
-    ended_at: datetime,
-    # response_id: str | None = None,
+    started_at: datetime | None = None,
+    ended_at: datetime | None = None,
     status: Literal["success", "error"] = "success",
     error_type: str | None = None,
+    batch_id: str | None = None,
+    custom_id: str | None = None,
 ) -> None:
-    """시작·종료 시각으로 elapsed_ms를 계산하고 GPT 호출 한 건을 버퍼에 기록
+    """GPT 요청 한 건의 토큰 사용량을 버퍼에 기록 (시작·종료 시각이 모두 있으면 elapsed_ms 계산)
 
-    잘못된 인자는 ValueError로 알리지만, 기록 실패는 GPT 호출 결과에 영향을 주지 않도록
-    로그만 남기고 삼킴. 실제 업로드는 flush_logs()에서 수행
+    - 배치 요청: started_at은 배치 생성 시각, ended_at은 응답 생성 시각
+    - 잘못된 인자는 ValueError, 기록 실패는 로그만 남기고 무시
+    - 실제 업로드는 flush_logs()에서 수행
     """
-    if started_at.utcoffset() is None or ended_at.utcoffset() is None:
+    if any(at is not None and at.utcoffset() is None for at in (started_at, ended_at)):
         raise ValueError("started_at, ended_at에 시간대가 필요합니다.")
     if request_type not in {"text", "image"}:
         raise ValueError("request_type은 text 또는 image여야 합니다.")
 
-    started_at = started_at.astimezone(settings.TIMEZONE)
-    ended_at = ended_at.astimezone(settings.TIMEZONE)
-    elapsed_ms = (ended_at - started_at).total_seconds() * 1000
-    if elapsed_ms < 0:
-        # datetime.now()는 벽시계라 NTP 보정 등으로 뒤로 갈 수 있으므로 0으로 기록
-        logger.warning(
-            "GPT 호출 종료 시각이 시작 시각보다 빠름: %s < %s", ended_at, started_at
-        )
-        elapsed_ms = 0.0
+    if started_at is not None:
+        started_at = started_at.astimezone(settings.TIMEZONE)
+    if ended_at is not None:
+        ended_at = ended_at.astimezone(settings.TIMEZONE)
+    elapsed_ms = None
+    if started_at is not None and ended_at is not None:
+        elapsed_ms = (ended_at - started_at).total_seconds() * 1000
+        if elapsed_ms < 0:
+            # 벽시계 기준이라 NTP 보정 등으로 뒤로 갈 수 있으므로 0으로 기록
+            logger.warning(
+                "GPT 호출 종료 시각이 시작 시각보다 빠름: %s < %s", ended_at, started_at
+            )
+            elapsed_ms = 0.0
 
     prompt_details = usage.prompt_tokens_details if usage else None
     completion_details = usage.completion_tokens_details if usage else None
     record = {
-        # "run_id": run_id,
+        "batch_id": batch_id,
+        "custom_id": custom_id,
         "source_url": source_url,
         "type": request_type,
         "model": model,
-        # "response_id": response_id,
         "status": status,
         "error_type": error_type,
-        "started_at": started_at.isoformat(timespec="milliseconds"),
-        "ended_at": ended_at.isoformat(timespec="milliseconds"),
-        "elapsed_ms": round(elapsed_ms, 3),
+        "started_at": (
+            started_at.isoformat(timespec="milliseconds") if started_at else None
+        ),
+        "ended_at": ended_at.isoformat(timespec="milliseconds") if ended_at else None,
+        "elapsed_ms": round(elapsed_ms, 3) if elapsed_ms is not None else None,
         "input_tokens": usage.prompt_tokens if usage else None,
         "cached_input_tokens": prompt_details.cached_tokens if prompt_details else None,
         "output_tokens": usage.completion_tokens if usage else None,
