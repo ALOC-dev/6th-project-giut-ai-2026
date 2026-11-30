@@ -1,9 +1,7 @@
 """배치 완료 알림용 OpenAI 웹훅 엔드포인트 등록
 
-OpenAI 웹훅은 배치별로 URL을 지정할 수 없고 프로젝트 단위로 엔드포인트를 등록한다.
-따라서 요청 종류(text/image)별 엔드포인트를 등록하되, 등록된 모든 엔드포인트가
-프로젝트의 모든 batch.* 이벤트를 받으므로 수신 측에서 배치 metadata의 request_type으로
-자기 종류의 배치인지 확인해야 한다. (웹훅 payload에는 배치 id(data.id)만 포함됨)
+웹훅은 프로젝트 단위이므로 등록된 엔드포인트가 모든 batch.* 이벤트 수신
+payload에는 배치 id만 있으므로 배치 종류(text/image)는 수신 측에서 metadata의 request_type으로 구분
 """
 
 import logging

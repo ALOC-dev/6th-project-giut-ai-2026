@@ -1,3 +1,5 @@
+"""추출된 공모전 정보를 백엔드 서버 API로 전송"""
+
 from datetime import datetime
 import logging
 from typing import Any, Mapping

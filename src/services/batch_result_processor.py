@@ -1,7 +1,6 @@
 """OpenAI Batch API 텍스트 필드 추출 결과를 후처리/필터링 후 백엔드로 전송
 
-batch_submitter.py에서 저장한 S3 컨텍스트 문서를 불러와 custom_id별 context에
-배치 응답 필드를 합친 뒤, collector.py와 같은 기준으로 필터링한다.
+batch_submitter.py에서 저장한 S3 컨텍스트 문서를 불러와 custom_id별 context에 배치 응답 필드를 합친 뒤 필터링한다.
 - 비어 있는 필드가 없거나 이미지가 없는 페이지: CompetitionBatchRequest 형식으로 바로 전송
 - 비어 있는 필드가 있고 이미지가 있는 페이지: 이미지 필드 추출 배치로 제출
   → 이미지 배치 완료 후 process_image_batch_results에서 합쳐 전송

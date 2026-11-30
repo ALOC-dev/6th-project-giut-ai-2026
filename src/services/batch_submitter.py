@@ -1,10 +1,8 @@
 """등록된 수집 사이트를 파싱한 후 텍스트 필드 추출 요청을 OpenAI Batch API로 제출
 
-collector.py의 extract_fields_from_text 호출 직전 단계까지를 담당한다.
-사이트별 수집/요청 생성 로직은 sources/ 패키지에 있고, 여기서는 공통 흐름만 처리한다.
-배치 결과를 받아 검증/이미지 추출/전송하는 단계는 별도 함수에서 처리하며,
-그때 필요한 페이지 정보(custom_id 기준)는 S3에 JSON으로 저장하고
-그 키를 배치 metadata의 context_s3_key에 기록한다.
+- 사이트별 수집/요청 생성은 sources/, 여기서는 공통 흐름만 처리
+- 결과 처리(batch_result_processor)에 필요한 페이지 정보는 custom_id별로 S3에 저장
+- S3 키는 배치 metadata의 context_s3_key에 기록
 """
 
 import asyncio

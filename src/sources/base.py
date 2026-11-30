@@ -1,7 +1,7 @@
 """수집 사이트 공통 인터페이스
 
-새 사이트를 추가할 때는 Source를 상속한 클래스를 sources/<사이트>.py에 만들고
-sources/__init__.py의 SOURCES에 등록한다.
+새 사이트를 추가할 때는 Source를 상속한 클래스를 sources/<사이트>.py에 만든 후
+sources/__init__.py의 SOURCES에 등록
 """
 
 from abc import ABC, abstractmethod
