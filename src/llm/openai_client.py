@@ -1,5 +1,5 @@
 from openai import AsyncOpenAI
-from src.config.settings import settings
+from config.settings import settings
 
 client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
 

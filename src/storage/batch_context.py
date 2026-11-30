@@ -4,8 +4,8 @@ from datetime import date, datetime
 from enum import Enum
 import json
 
-from src.config.settings import settings
-from src.storage.s3 import s3_client as _s3
+from config.settings import settings
+from storage.s3 import s3_client as _s3
 
 
 def _json_default(value: object) -> object:

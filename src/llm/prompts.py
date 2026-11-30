@@ -1,6 +1,6 @@
 from datetime import date
 
-from src.llm.dto import ActivityKindEnum, CategoryEnum
+from llm.dto import ActivityKindEnum, CategoryEnum
 
 FIELDS_DESCRIPTION = {
     "title": "- title (string): 공모전명(활동명) (실제 활동의 정식 명칭을 횟수, 수식어 등 생략 없이 명사형으로 작성)",

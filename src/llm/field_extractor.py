@@ -8,18 +8,18 @@ from urllib.parse import urlparse
 from openai import BadRequestError
 import requests
 
-from src.config.settings import settings
-from src.llm.openai_client import create_json_completion
-from src.llm.dto import ExtractedFields
-from src.llm.prompts import (
+from config.settings import settings
+from llm.openai_client import create_json_completion
+from llm.dto import ExtractedFields
+from llm.prompts import (
     FIELDS_DESCRIPTION,
     CONTEST_TEXT_PROMPT,
     CONTEST_IMAGE_PROMPT,
     UOS_TEXT_PROMPT,
     UOS_IMAGE_PROMPT,
 )
-from src.utils.image import to_base64_data_url
-from src.utils.log_handler import write_gpt_usage_log
+from utils.image import to_base64_data_url
+from utils.log_handler import write_gpt_usage_log
 
 logger = logging.getLogger(__name__)
 # OpenAI가 이미지 URL을 가져오거나 해석하지 못했을 때 반환하는 에러 코드

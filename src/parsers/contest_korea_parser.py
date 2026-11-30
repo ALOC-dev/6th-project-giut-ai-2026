@@ -11,7 +11,7 @@ import requests
 from bs4 import BeautifulSoup, Tag
 
 from config.constants import UrlType
-from src.llm.dto import TargetParticipantsEnum, ActivityKindEnum, CategoryEnum
+from llm.dto import TargetParticipantsEnum, ActivityKindEnum, CategoryEnum
 
 CATEGORY_MAPPINGS = {
     "문학•문예": [CategoryEnum.LITERATURE],

@@ -5,9 +5,9 @@ from typing import Any, Mapping
 import requests
 from pydantic import TypeAdapter
 
-from src.api.dto import CompetitionBatchRequest
-from src.config.settings import settings
-from src.utils.log_handler import write_backend_request_log
+from api.dto import CompetitionBatchRequest
+from config.settings import settings
+from utils.log_handler import write_backend_request_log
 
 COMPETITIONS_API_URL = settings.COMPETITIONS_API_URL
 logger = logging.getLogger(__name__)

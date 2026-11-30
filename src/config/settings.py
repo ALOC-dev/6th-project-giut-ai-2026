@@ -33,6 +33,9 @@ class Settings:
 
     # 배치 완료 웹훅을 받을 API Gateway 주소 ({주소}/webhook/openai/text, /images)
     LAMBDA_API_GATEWAY_URL = os.getenv("LAMBDA_API_GATEWAY_URL")
+    # 웹훅 엔드포인트별 서명 시크릿 (OpenAI 대시보드에서 엔드포인트마다 발급됨)
+    OPENAI_WEBHOOK_SECRET_TEXT = os.getenv("OPENAI_WEBHOOK_SECRET_TEXT")
+    OPENAI_WEBHOOK_SECRET_IMAGE = os.getenv("OPENAI_WEBHOOK_SECRET_IMAGE")
 
     TIMEZONE = ZoneInfo("Asia/Seoul")
 

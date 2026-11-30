@@ -5,12 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.config.settings import settings
-from src.llm import batch_webhooks
-from src.llm.dto import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
-from src.llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
-from src.services import batch_result_processor as processor
-from src.storage.batch_context import _json_default
+from config.settings import settings
+from llm import batch_webhooks
+from llm.dto import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
+from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
+from services import batch_result_processor as processor
+from storage.batch_context import _json_default
 
 TEXT_KEY = "batch_contexts/20261129T1200.json"
 IMAGE_KEY = "batch_contexts/20261129T1200_image.json"

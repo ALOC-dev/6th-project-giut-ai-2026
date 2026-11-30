@@ -18,7 +18,7 @@ from bs4 import BeautifulSoup
 from openai.lib._parsing._completions import type_to_response_format_param
 import requests
 
-from src.config.settings import settings
+from config.settings import settings
 from config.constants import (
     APPLY_PATH_KEYWORDS,
     CAMPUSPICK_HOSTNAME,
@@ -30,20 +30,20 @@ from config.constants import (
     UOS_HOSTNAME,
     UrlType,
 )
-from src.llm.batch_webhooks import ensure_batch_webhook
-from src.llm.dto import ExtractedFields
-from src.llm.openai_client import client
-from src.llm.prompts import (
+from llm.batch_webhooks import ensure_batch_webhook
+from llm.dto import ExtractedFields
+from llm.openai_client import client
+from llm.prompts import (
     FIELDS_DESCRIPTION,
     CONTEST_IMAGE_PROMPT,
     CONTEST_TEXT_PROMPT,
     UOS_IMAGE_PROMPT,
     UOS_TEXT_PROMPT,
 )
-from src.parsers.contest_korea_parser import parse_contest_korea
-from src.parsers.uos_rss_parser import parse_uos_rss
-from src.storage.batch_context import batch_context_key, save_batch_context
-from src.storage.collector_state import load_contest_korea_state
+from parsers.contest_korea_parser import parse_contest_korea
+from parsers.uos_rss_parser import parse_uos_rss
+from storage.batch_context import batch_context_key, save_batch_context
+from storage.collector_state import load_contest_korea_state
 
 logger = logging.getLogger(__name__)
 

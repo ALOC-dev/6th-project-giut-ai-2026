@@ -17,30 +17,38 @@ from typing import Any, Iterable
 
 from pydantic import ValidationError
 
-from src.api.dto import CompetitionBatchRequest
-from src.backend_client import post_competition
-from src.config.settings import settings
-from src.llm.batch_webhooks import BatchRequestType, ensure_batch_webhook
-from src.llm.dto import CategoryEnum, ExtractedFields
-from src.llm.openai_client import client
-from src.llm.prompts import FIELDS_DESCRIPTION
-from src.services.batch_submitter import (
+from api.dto import CompetitionBatchRequest
+from services.backend_client import post_competition
+from config.settings import settings
+from llm.batch_webhooks import BatchRequestType, ensure_batch_webhook
+from llm.dto import (
+    ActivityKindEnum,
+    CategoryEnum,
+    TargetParticipantsEnum,
+    ExtractedFields,
+)
+from llm.openai_client import client
+from llm.prompts import FIELDS_DESCRIPTION
+from services.batch_submitter import (
     BATCH_COMPLETION_WINDOW,
     BATCH_ENDPOINT,
     image_request_line,
 )
-from src.services.collector import InvalidContestError, check_valid_activity_after_text
-from src.storage.batch_context import (
+from storage.batch_context import (
     image_batch_context_key,
     load_batch_context,
     save_batch_context,
 )
-from src.storage.collector_state import save_contest_korea_state
+from storage.collector_state import save_contest_korea_state
 
 logger = logging.getLogger(__name__)
 
 # CompetitionBatchRequest로 보낼 필드 (context의 source, keys 등 내부용 키 제외)
 COMPETITION_FIELDS = (*FIELDS_DESCRIPTION, "images", "urls")
+
+
+class InvalidContestError(Exception):
+    """필드 추출 결과가 조건에 맞지 않을 시 발생하는 예외"""
 
 
 class BatchResponseError(Exception):
@@ -121,6 +129,50 @@ def _finalize_competition(fields: dict) -> dict:
     # 백엔드 전송 시 한 건 때문에 전체 요청이 실패하지 않도록 미리 개별 검증
     CompetitionBatchRequest.model_validate(fields)
     return fields
+
+
+def check_valid_activity_after_text(extracted_fields: dict):
+    """참여할 수 없는 활동이거나 팀 참가가 불가능한 경우 필터링 함수"""
+    application_end_at = extracted_fields.get("application_end_at", None)
+    target_participants = extracted_fields.get("target_participants", None)
+    activity_kind = extracted_fields.get("activity_kind", None)
+    is_team = extracted_fields.get("is_team", None)
+
+    error_message = ""
+
+    if (
+        application_end_at is not None
+        and application_end_at < datetime.now(settings.TIMEZONE).date()
+    ):
+        error_message = "마감일이 지난 활동입니다."
+    elif target_participants == TargetParticipantsEnum.NONE:
+        error_message = "대학(원)생이 참가할 수 없는 활동입니다."
+    elif activity_kind == ActivityKindEnum.INVALID_ACTIVITY:
+        error_message = "공모전 및 대외활동에 해당하지 않습니다."
+    elif is_team == False:
+        error_message = "팀으로 참가할 수 없는 활동입니다."
+
+    if error_message:
+        logger.info(f"[필터링됨] {extracted_fields}")
+        raise InvalidContestError(error_message)
+
+
+def check_valid_activity_after_image(extracted_fields: dict):
+    check_valid_activity_after_text(extracted_fields)
+
+    application_end_at = extracted_fields.get("application_end_at", None)
+    is_team = extracted_fields.get("is_team", None)
+
+    error_message = ""
+
+    if not application_end_at:
+        error_message = "신청 마감일 정보를 찾을 수 없습니다."
+    elif not is_team:
+        error_message = "팀으로 참가할 수 없는 활동입니다."
+
+    if error_message:
+        logger.info(f"[필터링됨] {extracted_fields}")
+        raise InvalidContestError(error_message)
 
 
 def merge_batch_results(
