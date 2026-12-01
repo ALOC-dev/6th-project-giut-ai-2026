@@ -1,9 +1,10 @@
 import asyncio
-from datetime import date
+from datetime import date, datetime
 import json
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from config.settings import settings
 from llm import batch_webhooks
@@ -11,6 +12,7 @@ from llm.dto import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
 from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
 from services import batch_result_processor as processor
 from services import batch_submitter as submitter
+from sources.base import Source
 from storage.batch_context import _json_default
 
 TEXT_KEY = "batch_contexts/20261129T1200.json"
@@ -424,7 +426,13 @@ def test_process_image_batch_results(env):
 
     result = asyncio.run(processor.process_image_batch_results(output, IMAGE_KEY))
 
-    assert result == {"total": 3, "sent": 2, "context_s3_key": IMAGE_KEY}
+    assert result == {
+        "total": 3,
+        "sent": 2,
+        "failed": 0,
+        "backend_error": None,
+        "context_s3_key": IMAGE_KEY,
+    }
     by_title = {c["title"]: c for c in env.posted[-1]}
     assert set(by_title) == {"이미지로채움", "이미지실패"}
 
@@ -471,7 +479,6 @@ def test_process_completed_batch_routing(env, monkeypatch):
     env.add_batch(
         "b-image", {"request_type": "image", "context_s3_key": IMAGE_KEY}, output
     )
-    env.add_batch("b-failed", {"request_type": "text"}, "", status="failed")
     env.add_batch("b-nokey", {"request_type": "text"}, output)
 
     run = lambda batch_id, kind: asyncio.run(
@@ -482,7 +489,6 @@ def test_process_completed_batch_routing(env, monkeypatch):
     assert run("b-text", "text") == {"ok": "text"}
     assert run("b-old", "text") == {"ok": "text"}  # request_type 없는 이전 배치
     assert run("b-image", "image") == {"ok": "image"}
-    assert run("b-failed", "text") is None
     with pytest.raises(RuntimeError, match="context_s3_key"):
         run("b-nokey", "text")
 
@@ -491,6 +497,179 @@ def test_process_completed_batch_routing(env, monkeypatch):
         ("text", TEXT_KEY, 1),
         ("image", IMAGE_KEY, 1),
     ]
+
+
+# ---------- 부분 실패·재처리 ----------
+
+
+def test_failed_pages_are_recorded(env):
+    env.store[TEXT_KEY] = _text_document(
+        {"uos-0": uos_context("정상"), "uos-1": uos_context("응답없음")}
+    )
+    output = jsonl([ok_line("uos-0", FULL)])
+
+    result = asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+
+    assert result["sent"] == 1 and result["failed"] == 1
+    assert list(env.store[TEXT_KEY]["failed"]) == ["uos-1"]
+    assert "배치 응답 없음" in env.store[TEXT_KEY]["failed"]["uos-1"]
+
+
+def test_retry_after_state_save_failure_does_not_repost(env, monkeypatch):
+    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
+    output = jsonl([ok_line("uos-0", FULL)])
+
+    def failing_save(states):
+        raise RuntimeError("s3 down")
+
+    monkeypatch.setattr(processor, "save_collector_state", failing_save)
+    with pytest.raises(RuntimeError):
+        asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+    assert len(env.posted) == 1
+    assert env.store[TEXT_KEY]["backend_sent_at"]
+    assert env.usage_logs == []  # 처리 완료 전에는 사용량을 기록하지 않음
+
+    monkeypatch.setattr(processor, "save_collector_state", env.state_saves.append)
+    asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+
+    assert len(env.posted) == 1  # 재처리 시 다시 전송하지 않음
+    assert env.state_saves == [env.store[TEXT_KEY]["source_states"]]
+    assert [log["custom_id"] for log in env.usage_logs] == ["uos-0"]
+
+
+def test_unfinished_text_batch_is_resubmitted_once(env):
+    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("a")})
+    meta = {"request_type": "text", "context_s3_key": TEXT_KEY}
+    # expired: 일부 결과가 있어도 버리고 전체 재요청
+    env.add_batch("batch-text", meta, jsonl([ok_line("uos-0", FULL)]), "expired")
+    run = lambda batch_id: asyncio.run(
+        processor.process_completed_batch(batch_id, "text")
+    )
+
+    result = run("batch-text")
+
+    new_batch_id = result["resubmitted"]
+    created = env.created_batches[0]
+    assert created["input_file_id"] == "file-text"  # 같은 입력 파일 재사용
+    assert created["metadata"]["context_s3_key"] == TEXT_KEY
+    assert created["metadata"]["request_type"] == "text"
+    document = env.store[TEXT_KEY]
+    assert document["batch_id"] == new_batch_id
+    assert document["resubmit_count"] == 1
+    assert document["previous_batches"] == [
+        {"batch_id": "batch-text", "status": "expired"}
+    ]
+    assert [log["batch_id"] for log in env.usage_logs] == ["batch-text"]
+
+    # 이전 배치 이벤트 중복 수신 시 다시 제출하지 않음
+    assert run("batch-text")["skipped"] == "already_resubmitted"
+    assert len(env.created_batches) == 1
+
+    # 재제출한 배치도 실패하면 포기 (수집 상태 저장·전송 없음)
+    env.add_batch(new_batch_id, meta, "", "failed")
+    assert run(new_batch_id)["abandoned"] == new_batch_id
+    assert env.store[TEXT_KEY]["abandoned_at"]
+    assert len(env.created_batches) == 1
+    assert env.posted == [] and env.state_saves == []
+    assert run(new_batch_id)["skipped"] == "already_processed"
+
+
+@pytest.mark.parametrize("status", ["failed", "expired", "cancelled"])
+def test_unfinished_image_batch_resubmits_then_falls_back(env, status):
+    _prepare_image_document(env)
+    meta = {"request_type": "image", "context_s3_key": IMAGE_KEY}
+    first_batch_id = env.store[IMAGE_KEY]["batch_id"]
+    input_file_id = env.store[IMAGE_KEY]["input_file_id"]
+    batches_before = len(env.created_batches)
+    env.add_batch(first_batch_id, meta, "", status)
+
+    result = asyncio.run(processor.process_completed_batch(first_batch_id, "image"))
+
+    new_batch_id = result["resubmitted"]
+    assert len(env.created_batches) == batches_before + 1
+    assert env.created_batches[-1]["input_file_id"] == input_file_id
+    assert "processed_at" not in env.store[IMAGE_KEY]
+
+    # 재제출한 배치도 실패하면 텍스트 단계 값만으로 전송
+    env.add_batch(new_batch_id, meta, "", status)
+    result = asyncio.run(processor.process_completed_batch(new_batch_id, "image"))
+
+    assert result["total"] == 3 and result["sent"] == 3
+    assert env.store[IMAGE_KEY]["processed_at"]
+    assert len(env.created_batches) == batches_before + 1
+
+
+def test_in_progress_batch_is_skipped(env):
+    env.add_batch(
+        "b-run", {"request_type": "image", "context_s3_key": IMAGE_KEY}, "", "finalizing"
+    )
+    assert asyncio.run(processor.process_completed_batch("b-run", "image")) is None
+    assert env.posted == []
+
+def _http_error(status_code: int) -> requests.HTTPError:
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = b'{"message": "invalid"}'
+    return requests.HTTPError(response=response)
+
+
+def test_permanent_backend_rejection_stops_webhook_retry(env):
+    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("거부됨")})
+    env.post_error = _http_error(422)
+
+    # 예외를 전파하지 않음 → 웹훅 200 → OpenAI 재전송 중단
+    result = asyncio.run(
+        processor.process_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
+    )
+
+    assert result["sent"] == 0 and result["backend_error"] == 422
+    document = env.store[TEXT_KEY]
+    assert document["backend_error"]["status_code"] == 422
+    assert [c["title"] for c in document["unsent_competitions"]] == ["거부됨"]
+    assert "backend_sent_at" not in document
+    assert document["processed_at"]
+    assert env.state_saves == [document["source_states"]]
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 429, 500])
+def test_retryable_backend_errors_propagate(env, status_code):
+    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("재시도")})
+    env.post_error = _http_error(status_code)
+
+    with pytest.raises(requests.HTTPError):
+        asyncio.run(
+            processor.process_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
+        )
+    assert "processed_at" not in env.store[TEXT_KEY]
+    assert env.state_saves == []
+
+
+def test_submit_without_text_requests_processes_immediately(env, monkeypatch):
+    class PrefilledSource(Source):
+        name = "uos"
+
+        async def collect(self, start, end, state):
+            return [{"source_url": "https://www.uos.ac.kr/파서값"}], {"cursor": 9}
+
+        def build_request(self, index, page):
+            # 파서가 모든 필드를 채워 텍스트 요청이 필요 없는 페이지
+            context = uos_context("파서값")
+            context.pop("has_text_request")
+            context["prefilled"] = {k: v for k, v in FULL.items() if k != "title"}
+            context["keys"] = []
+            return "uos-0", context, None
+
+    monkeypatch.setattr(submitter, "SOURCES", {"uos": PrefilledSource()})
+    monkeypatch.setattr(submitter, "load_collector_state", lambda: {})
+    run_at = datetime(2026, 11, 29, 12, tzinfo=settings.TIMEZONE)
+
+    result = asyncio.run(submitter.submit_extraction_batch(run_at))
+
+    assert result["batch_id"] is None and env.created_batches == []
+    assert result["processed"]["sent"] == 1
+    assert [[c["title"] for c in batch] for batch in env.posted] == [["파서값"]]
+    assert env.state_saves == [{"uos": {"cursor": 9}}]
+    assert env.store[result["context_s3_key"]]["processed_at"]
 
 
 # ---------- 배치 사용량 기록 ----------

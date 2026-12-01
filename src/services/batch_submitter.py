@@ -12,6 +12,8 @@ from datetime import datetime, timedelta
 import json
 import logging
 
+# private 모듈이므로 requirements.txt의 openai 버전 고정(==)을 유지할 것
+# (업그레이드 시 경로·시그니처 변경 여부 확인 필요)
 from openai.lib._parsing._completions import type_to_response_format_param
 
 from config.settings import settings
@@ -97,6 +99,77 @@ def _iso(value: datetime | str | None) -> str:
     return value.isoformat() if isinstance(value, datetime) else str(value)
 
 
+async def _delete_file_quietly(file_id: str) -> None:
+    """배치 생성에 실패한 입력 파일 정리 (실패해도 원래 예외를 가리지 않도록 로그만 남김)"""
+    try:
+        await client.files.delete(file_id)
+    except Exception:
+        logger.exception("입력 파일 삭제 실패: %s", file_id)
+
+
+async def _create_batch(
+    request_type: BatchRequestType,
+    input_file_id: str,
+    context_s3_key: str,
+    document: dict,
+):
+    """업로드된 입력 파일로 배치 생성 (웹훅 엔드포인트 등록 확인 포함)"""
+    await ensure_batch_webhook(request_type)
+    return await client.batches.create(
+        input_file_id=input_file_id,
+        endpoint=BATCH_ENDPOINT,
+        completion_window=BATCH_COMPLETION_WINDOW,
+        metadata={
+            # 웹훅은 모든 배치 이벤트를 받으므로 수신 측에서 이 값으로 종류를 구분
+            "request_type": request_type,
+            "window_start": _iso(document.get("window_start")),
+            "window_end": _iso(document.get("window_end")),
+            "context_s3_key": context_s3_key,
+        },
+    )
+
+
+async def resubmit_batch(
+    request_type: BatchRequestType,
+    context_s3_key: str,
+    document: dict,
+    failed_batch_id: str,
+    failed_status: str,
+) -> str:
+    """완료되지 못한 배치를 같은 입력 파일로 다시 제출
+
+    - 본문 재수집 없이 컨텍스트 문서와 OpenAI 입력 파일(input_file_id)을 그대로 재사용
+    - 문서의 batch_id를 새 배치로 바꾸고 resubmit_count, previous_batches 기록
+    반환값: 새 batch_id
+    """
+    batch = await _create_batch(
+        request_type, document["input_file_id"], context_s3_key, document
+    )
+    document.setdefault("previous_batches", []).append(
+        {"batch_id": failed_batch_id, "status": failed_status}
+    )
+    document["batch_id"] = batch.id
+    document["resubmit_count"] = document.get("resubmit_count", 0) + 1
+    try:
+        await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    except Exception:
+        logger.exception(
+            "%s 배치 재제출 후 컨텍스트 저장 실패: batch_id=%s, context=%s",
+            request_type,
+            batch.id,
+            context_s3_key,
+        )
+        raise
+    logger.warning(
+        "%s 배치 재제출: %s (%s) → %s",
+        request_type,
+        failed_batch_id,
+        failed_status,
+        batch.id,
+    )
+    return batch.id
+
+
 async def _submit_batch(
     request_type: BatchRequestType,
     lines: list[dict],
@@ -114,24 +187,33 @@ async def _submit_batch(
         purpose="batch",
     )
     document["input_file_id"] = input_file.id
-    # 배치 완료 전에 결과 처리 단계가 컨텍스트를 읽을 수 있도록 배치 생성 전에 먼저 저장
-    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    try:
+        # 배치 완료 전에 결과 처리 단계가 컨텍스트를 읽을 수 있도록 배치 생성 전에 먼저 저장
+        await asyncio.to_thread(save_batch_context, context_s3_key, document)
 
-    await ensure_batch_webhook(request_type)
-    batch = await client.batches.create(
-        input_file_id=input_file.id,
-        endpoint=BATCH_ENDPOINT,
-        completion_window=BATCH_COMPLETION_WINDOW,
-        metadata={
-            # 웹훅은 모든 배치 이벤트를 받으므로 수신 측에서 이 값으로 종류를 구분
-            "request_type": request_type,
-            "window_start": _iso(document.get("window_start")),
-            "window_end": _iso(document.get("window_end")),
-            "context_s3_key": context_s3_key,
-        },
-    )
+        batch = await _create_batch(
+            request_type, input_file.id, context_s3_key, document
+        )
+    except Exception:
+        logger.exception(
+            "%s 배치 생성 실패, 입력 파일 삭제 시도: %s", request_type, input_file.id
+        )
+        await _delete_file_quietly(input_file.id)
+        raise
+
     document["batch_id"] = batch.id
-    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    try:
+        await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    except Exception:
+        # 배치는 이미 생성됨: 결과 처리는 metadata의 context_s3_key로 진행되지만
+        # 이 실행을 재시도하면 같은 요청이 다시 제출되므로 추적용으로 batch_id를 남김
+        logger.exception(
+            "%s 배치 생성 후 컨텍스트 저장 실패: batch_id=%s, context=%s",
+            request_type,
+            batch.id,
+            context_s3_key,
+        )
+        raise
     logger.info(
         "%s 배치 제출 완료: %s (요청 %d건, 페이지 %d건)",
         request_type,
@@ -216,8 +298,12 @@ async def submit_extraction_batch(run_at: datetime) -> dict:
         contexts: custom_id별 결과 처리에 필요한 페이지 정보 (source: 사이트 이름)
             (has_text_request가 False면 배치 결과 없이 이미지 추출 단계로 넘겨야 함)
             Enum은 value, 날짜는 ISO 문자열로 저장됨
+        결과 처리 단계에서 추가: backend_sent_at, failed(custom_id별 실패 사유), processed_at,
+            resubmit_count, previous_batches(재제출 전 배치), abandoned_at(재제출 후에도 실패),
+            backend_error, unsent_competitions(백엔드가 거부해 수동 재전송이 필요한 목록)
 
-    반환값: batch_id, input_file_id, context_s3_key, source_states
+    반환값: batch_id, input_file_id, context_s3_key, source_states,
+        processed(텍스트 요청 없이 바로 결과 처리한 경우 그 결과, 아니면 None)
     """
     if run_at.utcoffset() is None:
         raise ValueError("run_at에 시간대 정보 없음")
@@ -260,6 +346,7 @@ async def submit_extraction_batch(run_at: datetime) -> dict:
         "contexts": contexts,
     }
 
+    processed = None
     if lines:
         await _submit_batch("text", lines, context_s3_key, document)
     else:
@@ -271,9 +358,18 @@ async def submit_extraction_batch(run_at: datetime) -> dict:
         context_s3_key,
     )
 
+    if not lines and contexts:
+        # 배치가 없으면 웹훅이 오지 않으므로 파서 값만으로 바로 결과 처리
+        # (현재는 summary를 항상 요청하므로 발생하지 않지만, 처리 누락·수집 상태 정체 방지용)
+        # 결과 처리 모듈이 이 모듈을 import하므로 순환 import를 피해 함수 안에서 import
+        from services.batch_result_processor import process_batch_results
+
+        processed = await process_batch_results([], context_s3_key)
+
     return {
         "batch_id": document["batch_id"],
         "input_file_id": document["input_file_id"],
         "context_s3_key": context_s3_key,
         "source_states": new_states,
+        "processed": processed,
     }

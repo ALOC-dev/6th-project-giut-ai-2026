@@ -16,6 +16,7 @@ from typing import Any, Iterable
 
 from openai.types import CompletionUsage
 from pydantic import ValidationError
+import requests
 
 from api.dto import CompetitionBatchRequest
 from services.backend_client import post_competition
@@ -29,7 +30,11 @@ from llm.dto import (
 )
 from llm.openai_client import client
 from llm.prompts import FIELDS_DESCRIPTION
-from services.batch_submitter import image_request_line, submit_image_batch
+from services.batch_submitter import (
+    image_request_line,
+    resubmit_batch,
+    submit_image_batch,
+)
 from storage.batch_context import load_batch_context, save_batch_context
 from storage.collector_state import save_collector_state
 from utils.log_handler import write_gpt_usage_log
@@ -197,7 +202,7 @@ def check_valid_activity_after_text(extracted_fields: dict):
         error_message = "팀으로 참가할 수 없는 활동입니다."
 
     if error_message:
-        logger.info(f"[필터링됨] {extracted_fields}")
+        logger.debug("[필터링됨] %s", extracted_fields)
         raise InvalidContestError(error_message)
 
 
@@ -215,16 +220,19 @@ def check_valid_activity_after_image(extracted_fields: dict):
         error_message = "팀으로 참가할 수 없는 활동입니다."
 
     if error_message:
-        logger.info(f"[필터링됨] {extracted_fields}")
+        logger.debug("[필터링됨] %s", extracted_fields)
         raise InvalidContestError(error_message)
 
 
 def merge_batch_results(
-    contexts: dict[str, dict], batch_output: str | Iterable[dict]
+    contexts: dict[str, dict],
+    batch_output: str | Iterable[dict],
+    failed: dict[str, str] | None = None,
 ) -> tuple[list[dict], dict[str, dict], list[dict]]:
     """custom_id별 context에 배치 응답 필드를 추가하고 다음 단계별로 분류
 
-    - 응답이 실패했거나 없는 페이지, 필터링된 페이지는 로그만 남기고 제외
+    - 필터링된 페이지는 제외
+    - 응답이 실패했거나 없는 페이지, 후처리 중 예외가 난 페이지는 제외하고 failed에 사유 기록
     - has_text_request가 False인 페이지는 파서 추출값(prefilled)만으로 처리
     - 텍스트 추출 후에도 비어 있는 필드가 있고 이미지가 있으면 이미지 추출 대상으로 분류
 
@@ -275,9 +283,11 @@ def merge_batch_results(
             logger.info("필터링됨: %s (%s)", source_url, exc)
         except BatchResponseError as exc:
             logger.error("배치 응답 처리 실패: %s %s (%s)", custom_id, source_url, exc)
-        except Exception:
-            # 한 페이지 실패가 전체 처리를 중단시키지 않도록 로그만 남기고 제외
+            _record_failure(failed, custom_id, exc)
+        except Exception as exc:
+            # 한 페이지 실패가 전체 처리를 중단시키지 않도록 제외 후 실패 목록에 기록
             logger.exception("배치 결과 후처리 실패: %s %s", custom_id, source_url)
+            _record_failure(failed, custom_id, exc)
 
     return competitions, image_contexts, image_lines
 
@@ -289,6 +299,75 @@ def _source_states(document: dict) -> dict:
     if document.get("last_str_nos"):
         return {"contest_korea": document["last_str_nos"]}
     return {}
+
+
+def _record_failure(failed: dict[str, str] | None, custom_id: str, exc: Exception):
+    if failed is not None:
+        failed[custom_id] = f"{type(exc).__name__}: {exc}"
+
+
+def _report_failures(kind: str, context_s3_key: str, failed: dict[str, str]) -> None:
+    """실패 페이지는 컨텍스트 문서의 failed에 남아 수동 재처리 가능 (수집 상태는 이미 진행됨)"""
+    if failed:
+        logger.error(
+            "%s 배치에서 처리하지 못한 페이지 %d건 (재처리 필요, 컨텍스트: %s): %s",
+            kind,
+            len(failed),
+            context_s3_key,
+            ", ".join(failed),
+        )
+
+
+# 다시 보내도 결과가 같은 4xx에서 제외할 코드 (인증 설정 수정이나 시간 경과로 해결될 수 있음)
+_RETRYABLE_CLIENT_ERRORS = {401, 403, 408, 429}
+
+
+def _is_permanent_backend_error(exc: requests.HTTPError) -> bool:
+    status_code = exc.response.status_code if exc.response is not None else None
+    return (
+        status_code is not None
+        and 400 <= status_code < 500
+        and status_code not in _RETRYABLE_CLIENT_ERRORS
+    )
+
+
+async def _post_once(
+    context_s3_key: str, document: dict, competitions: list[dict]
+) -> bool:
+    """백엔드 전송 후 문서에 backend_sent_at 기록 (이후 단계 실패로 재처리될 때 중복 전송 방지)
+
+    - 요청 내용 문제인 4xx(400, 422 등): 웹훅 재전송으로 반복 실패하지 않도록 예외를 전파하지 않고
+      문서에 backend_error와 전송하지 못한 목록(unsent_competitions)을 남겨 수동 재전송
+    - 그 외 실패(5xx, 연결 오류, 401/403/408/429): 예외 전파 → 웹훅 500 → OpenAI 재전송으로 재시도
+    반환값: 백엔드에 전송했는지(이미 전송한 경우 포함)
+    """
+    if document.get("backend_sent_at"):
+        logger.info("이미 백엔드로 전송된 컨텍스트, 전송 생략: %s", context_s3_key)
+        return True
+    if competitions:
+        try:
+            await asyncio.to_thread(
+                post_competition, competitions, settings.X_AI_API_KEY
+            )
+        except requests.HTTPError as exc:
+            if not _is_permanent_backend_error(exc):
+                raise
+            logger.error(
+                "백엔드가 요청을 거부함 (%s), 재시도 중단하고 컨텍스트에 기록: %s",
+                exc.response.status_code,
+                context_s3_key,
+            )
+            document["backend_error"] = {
+                "status_code": exc.response.status_code,
+                "body": exc.response.text[:2000],
+                "at": datetime.now(settings.TIMEZONE),
+            }
+            document["unsent_competitions"] = competitions
+            await asyncio.to_thread(save_batch_context, context_s3_key, document)
+            return False
+    document["backend_sent_at"] = datetime.now(settings.TIMEZONE)
+    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    return True
 
 
 async def _mark_processed(context_s3_key: str, document: dict) -> None:
@@ -322,8 +401,9 @@ async def process_batch_results(
         return {"skipped": "already_processed", "context_s3_key": context_s3_key}
     contexts = document.get("contexts", {})
 
+    failed: dict[str, str] = {}
     competitions, image_contexts, image_lines = merge_batch_results(
-        contexts, batch_output
+        contexts, batch_output, failed
     )
 
     image_batch_id = document.get("image_batch_id")
@@ -337,15 +417,15 @@ async def process_batch_results(
         document["image_context_s3_key"] = image_context_s3_key
         await asyncio.to_thread(save_batch_context, context_s3_key, document)
 
-    if competitions:
-        await asyncio.to_thread(post_competition, competitions, settings.X_AI_API_KEY)
+    sent = await _post_once(context_s3_key, document, competitions)
+    if competitions and sent:
         logger.info(
             "백엔드 전송 완료: %d건 (페이지 %d건, 이미지 추출 대기 %d건)",
             len(competitions),
             len(contexts),
             len(image_lines),
         )
-    else:
+    elif not competitions:
         logger.info(
             "백엔드로 바로 전송할 공모전이 없음 (페이지 %d건, 이미지 추출 대기 %d건)",
             len(contexts),
@@ -355,15 +435,19 @@ async def process_batch_results(
     source_states = _source_states(document)
     if source_states:
         await asyncio.to_thread(save_collector_state, source_states)
-    # 재처리 시 중복 기록되지 않도록 처리가 끝난 뒤에 기록
+    document["failed"] = failed
+    await _mark_processed(context_s3_key, document)
+    _report_failures("텍스트", context_s3_key, failed)
+    # 처리 완료 표시 후 기록해야 재처리 시 중복 기록되지 않음
     log_batch_usage(
         batch_output, contexts, "text", document.get("batch_id"), batch_created_at
     )
-    await _mark_processed(context_s3_key, document)
 
     return {
         "total": len(contexts),
-        "sent": len(competitions),
+        "sent": len(competitions) if sent else 0,
+        "failed": len(failed),
+        "backend_error": (document.get("backend_error") or {}).get("status_code"),
         "image_requests": len(image_lines),
         "image_batch_id": image_batch_id,
         "image_context_s3_key": image_context_s3_key,
@@ -380,7 +464,9 @@ def _typed_image_fields(fields: dict) -> dict:
 
 
 def merge_image_batch_results(
-    contexts: dict[str, dict], batch_output: str | Iterable[dict]
+    contexts: dict[str, dict],
+    batch_output: str | Iterable[dict],
+    failed: dict[str, str] | None = None,
 ) -> list[dict]:
     """텍스트 단계 필드에 이미지 배치 응답 중 값이 있는 필드만 덮어써 전송할 공모전 목록 반환
 
@@ -425,11 +511,12 @@ def merge_image_batch_results(
             competitions.append(_finalize_competition(fields))
         except InvalidContestError as exc:
             logger.info("필터링됨: %s (%s)", source_url, exc)
-        except Exception:
-            # 한 페이지 실패가 전체 처리를 중단시키지 않도록 로그만 남기고 제외
+        except Exception as exc:
+            # 한 페이지 실패가 전체 처리를 중단시키지 않도록 제외 후 실패 목록에 기록
             logger.exception(
                 "이미지 배치 결과 후처리 실패: %s %s", custom_id, source_url
             )
+            _record_failure(failed, custom_id, exc)
 
     return competitions
 
@@ -454,28 +541,38 @@ async def process_image_batch_results(
         return {"skipped": "already_processed", "context_s3_key": context_s3_key}
     contexts = document.get("contexts", {})
 
-    competitions = merge_image_batch_results(contexts, batch_output)
+    failed: dict[str, str] = {}
+    competitions = merge_image_batch_results(contexts, batch_output, failed)
 
-    if competitions:
-        await asyncio.to_thread(post_competition, competitions, settings.X_AI_API_KEY)
+    sent = await _post_once(context_s3_key, document, competitions)
+    if competitions and sent:
         logger.info(
             "이미지 단계 백엔드 전송 완료: %d건 (페이지 %d건)",
             len(competitions),
             len(contexts),
         )
-    else:
+    elif not competitions:
         logger.info("이미지 단계에서 전송할 공모전이 없음 (페이지 %d건)", len(contexts))
+    document["failed"] = failed
+    await _mark_processed(context_s3_key, document)
+    _report_failures("이미지", context_s3_key, failed)
     log_batch_usage(
         batch_output, contexts, "image", document.get("batch_id"), batch_created_at
     )
-    await _mark_processed(context_s3_key, document)
 
     return {
         "total": len(contexts),
-        "sent": len(competitions),
+        "sent": len(competitions) if sent else 0,
+        "failed": len(failed),
+        "backend_error": (document.get("backend_error") or {}).get("status_code"),
         "context_s3_key": context_s3_key,
     }
 
+
+# 더 이상 진행되지 않는 실패 상태 (expired는 일부 요청 결과가 있을 수 있음)
+_TERMINAL_FAILURE_STATUSES = ("failed", "expired", "cancelled")
+# 완료되지 못한 배치를 같은 입력 파일로 다시 제출하는 최대 횟수
+MAX_RESUBMITS = 1
 
 _PROCESSORS = {
     "text": process_batch_results,
@@ -492,7 +589,7 @@ async def process_completed_batch(
     배치 metadata의 request_type이 이 라우트의 종류와 다르면 처리하지 않고 None 반환
     (request_type이 없는 배치는 이전에 제출된 텍스트 배치로 간주)
 
-    완료되지 않은 배치(failed, expired, cancelled)도 로그만 남기고 None 반환
+    완료되지 않고 종료된 배치(failed, expired, cancelled)는 _handle_unfinished_batch에서 처리
     """
     batch = await client.batches.retrieve(batch_id)
     metadata = batch.metadata or {}
@@ -501,9 +598,9 @@ async def process_completed_batch(
         logger.debug("다른 종류의 배치 무시: %s (%s)", batch_id, batch_type)
         return None
 
-    if batch.status != "completed":
-        logger.error(
-            "완료되지 않은 %s 배치: %s (%s)", request_type, batch_id, batch.status
+    if batch.status not in ("completed", *_TERMINAL_FAILURE_STATUSES):
+        logger.info(
+            "진행 중인 %s 배치 무시: %s (%s)", request_type, batch_id, batch.status
         )
         return None
 
@@ -517,4 +614,62 @@ async def process_completed_batch(
             content = await client.files.content(file_id)
             lines.extend(_iter_output_lines(content.text))
 
+    if batch.status != "completed":
+        return await _handle_unfinished_batch(
+            batch, request_type, context_s3_key, lines
+        )
     return await _PROCESSORS[request_type](lines, context_s3_key, batch.created_at)
+
+
+async def _handle_unfinished_batch(
+    batch, request_type: BatchRequestType, context_s3_key: str, lines: list[dict]
+) -> dict | None:
+    """완료되지 못하고 종료된 배치(failed, expired, cancelled) 처리
+
+    - MAX_RESUBMITS회까지는 같은 입력 파일로 재제출 (expired의 일부 결과는 버리고 전체 재요청)
+    - 재제출 횟수 초과 시
+        텍스트: 포기 (수집 상태가 갱신되지 않아 상태 기반 사이트는 다음 수집에서 재시도,
+            시립대처럼 시간 구간으로 수집하는 사이트는 해당 구간 유실)
+        이미지: 받은 결과만 반영하고 나머지는 텍스트 단계 값으로 전송
+    - 버려지는 일부 결과도 토큰은 과금되므로 사용량 로그는 기록
+    """
+    logger.error(
+        "완료되지 않은 %s 배치: %s (%s)", request_type, batch.id, batch.status
+    )
+    document = await asyncio.to_thread(load_batch_context, context_s3_key)
+    if document.get("processed_at") or document.get("abandoned_at"):
+        logger.info("이미 처리가 끝난 %s 배치 컨텍스트: %s", request_type, context_s3_key)
+        return {"skipped": "already_processed", "context_s3_key": context_s3_key}
+    if document.get("batch_id") not in (None, batch.id):
+        # 웹훅 중복 수신: 이미 재제출해 문서의 batch_id가 새 배치로 바뀐 경우
+        logger.info("이미 재제출된 %s 배치 이벤트 무시: %s", request_type, batch.id)
+        return {"skipped": "already_resubmitted", "context_s3_key": context_s3_key}
+    contexts = document.get("contexts", {})
+
+    if document.get("resubmit_count", 0) < MAX_RESUBMITS:
+        new_batch_id = await resubmit_batch(
+            request_type, context_s3_key, document, batch.id, batch.status
+        )
+        log_batch_usage(lines, contexts, request_type, batch.id, batch.created_at)
+        return {
+            "resubmitted": new_batch_id,
+            "previous_batch_id": batch.id,
+            "status": batch.status,
+            "context_s3_key": context_s3_key,
+        }
+
+    if request_type == "image":
+        logger.error(
+            "이미지 배치 재제출 횟수 초과, 텍스트 단계 값으로 전송: %s", context_s3_key
+        )
+        return await _PROCESSORS["image"](lines, context_s3_key, batch.created_at)
+
+    logger.error(
+        "텍스트 배치 재제출 횟수 초과, 처리 포기 (페이지 %d건): %s",
+        len(contexts),
+        context_s3_key,
+    )
+    document["abandoned_at"] = datetime.now(settings.TIMEZONE)
+    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    log_batch_usage(lines, contexts, request_type, batch.id, batch.created_at)
+    return {"abandoned": batch.id, "status": batch.status, "context_s3_key": context_s3_key}
