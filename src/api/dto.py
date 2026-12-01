@@ -3,7 +3,7 @@ from typing import Annotated, Optional
 from pydantic import BaseModel, ConfigDict, PlainSerializer
 from pydantic.alias_generators import to_camel
 
-from src.llm.dto import TargetParticipantsEnum, ActivityKindEnum, CategoryEnum
+from llm.dto import TargetParticipantsEnum, ActivityKindEnum, CategoryEnum
 
 EnumName = PlainSerializer(lambda e: e.name, return_type=str)
 

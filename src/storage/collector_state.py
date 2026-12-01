@@ -1,54 +1,60 @@
-"""정기 수집 상태(콘테스트코리아 목록별 마지막 str_no)를 S3에 저장/로드"""
+"""정기 수집 상태(사이트별 마지막 수집 위치)를 S3에 저장/로드
 
-from datetime import datetime
+S3 문서 형식: {사이트 이름: 그 사이트의 수집 상태}
+    예) {"contest_korea": {"contest": 202611290001, "activity": 202611290002}}
+"""
+
 import json
-import logging
+from typing import Any
 
 from botocore.exceptions import ClientError
 
-from src.config import settings
-from src.storage.s3 import s3_client
-
-logger = logging.getLogger(__name__)
+from config.settings import settings
+from storage.s3 import s3_client
 
 
-def load_contest_korea_state(
-    list_names: list[str], window_start: datetime
-) -> dict[str, int]:
-    """목록별 마지막으로 수집한 콘테스트코리아 str_no 로드
+# 사이트별 구조로 바꾸기 전 형식의 키 → 사이트 이름
+_LEGACY_KEYS = {"contest_korea_last_str_no": "contest_korea"}
 
-    저장된 값이 없으면 수집 구간 시작일 0번으로 간주(해당 날짜 게시물부터 수집)
+
+def load_collector_state() -> dict[str, Any]:
+    """사이트 이름별 수집 상태 로드
+
+    - 저장된 객체가 없으면(NoSuchKey) 빈 dict (각 사이트가 기본 위치부터 수집)
+    - 그 외 S3 오류나 형식 오류는 예외 전파
+      (빈 상태로 진행하면 재수집·중복 제출되고, 저장 시 다른 사이트 상태를 덮어씀)
     """
-    default = int(window_start.strftime("%Y%m%d") + "0000")
     try:
         response = s3_client.get_object(
             Bucket=settings.BATCH_CONTEXT_S3_BUCKET, Key=settings.COLLECTOR_STATE_S3_KEY
         )
-        state = json.loads(response["Body"].read().decode("utf-8"))
-        saved = state.get("contest_korea_last_str_no", {})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "NoSuchKey":
-            logger.exception(
-                "수집 상태를 읽을 수 없음: %s", settings.COLLECTOR_STATE_S3_KEY
-            )
-        saved = {}
-    except (ValueError, AttributeError):
-        logger.exception("수집 상태 형식 오류: %s", settings.COLLECTOR_STATE_S3_KEY)
-        saved = {}
+        if exc.response.get("Error", {}).get("Code") == "NoSuchKey":
+            return {}
+        raise
 
-    return {
-        name: int(saved[name]) if str(saved.get(name, "")).isdigit() else default
-        for name in list_names
-    }
+    state = json.loads(response["Body"].read().decode("utf-8"))
+    if not isinstance(state, dict):
+        raise ValueError(
+            f"수집 상태가 JSON 객체가 아님: {settings.COLLECTOR_STATE_S3_KEY}"
+        )
+
+    for legacy_key, name in _LEGACY_KEYS.items():
+        if legacy_key in state:
+            state.setdefault(name, state[legacy_key])
+            del state[legacy_key]
+    return state
 
 
-def save_contest_korea_state(last_str_nos: dict[str, int]) -> None:
-    """배치 결과 처리 및 백엔드 전송이 성공한 뒤에만 호출할 것 (실패 시 다음 수집에서 재시도)"""
+def save_collector_state(states: dict[str, Any]) -> None:
+    """주어진 사이트의 수집 상태만 갱신 (나머지 사이트 상태는 유지)
+
+    배치 결과 처리 및 백엔드 전송이 성공한 뒤에만 호출할 것 (실패 시 다음 수집에서 재시도)
+    """
+    merged = {**load_collector_state(), **states}
     s3_client.put_object(
         Bucket=settings.BATCH_CONTEXT_S3_BUCKET,
         Key=settings.COLLECTOR_STATE_S3_KEY,
-        Body=json.dumps({"contest_korea_last_str_no": last_str_nos}, indent=2).encode(
-            "utf-8"
-        ),
+        Body=json.dumps(merged, indent=2, ensure_ascii=False).encode("utf-8"),
         ContentType="application/json; charset=utf-8",
     )

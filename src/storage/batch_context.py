@@ -4,8 +4,8 @@ from datetime import date, datetime
 from enum import Enum
 import json
 
-from src.config import settings
-from src.storage.s3 import s3_client as _s3
+from config.settings import settings
+from storage.s3 import s3_client as _s3
 
 
 def _json_default(value: object) -> object:
@@ -21,6 +21,11 @@ def batch_context_key(window_end: datetime) -> str:
     """수집 구간 끝(KST) 기준 키: 같은 구간 재실행 시 같은 키를 덮어씀"""
     window_end_kst = window_end.astimezone(settings.TIMEZONE).strftime("%Y%m%dT%H%M")
     return f"{settings.BATCH_CONTEXT_S3_PREFIX}/{window_end_kst}.json"
+
+
+def image_batch_context_key(text_context_key: str) -> str:
+    """텍스트 배치 컨텍스트 키에서 이미지 배치 컨텍스트 키 생성 (같은 구간끼리 짝을 이룸)"""
+    return text_context_key.removesuffix(".json") + "_image.json"
 
 
 def save_batch_context(key: str, document: dict) -> None:
