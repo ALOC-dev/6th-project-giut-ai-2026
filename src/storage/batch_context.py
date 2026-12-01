@@ -28,6 +28,11 @@ def image_batch_context_key(text_context_key: str) -> str:
     return text_context_key.removesuffix(".json") + "_image.json"
 
 
+def base64_retry_context_key(image_context_key: str) -> str:
+    """이미지 배치 컨텍스트 키에서 base64 재시도 배치 컨텍스트 키 생성"""
+    return image_context_key.removesuffix(".json") + "_b64.json"
+
+
 def save_batch_context(key: str, document: dict) -> None:
     _s3.put_object(
         Bucket=settings.BATCH_CONTEXT_S3_BUCKET,
