@@ -1,10 +1,10 @@
 from openai import AsyncOpenAI
 from config.settings import settings
 
-# SDK 기본값(요청당 10분, 재시도 2회)이면 API Gateway 제한(29초)을 넘겨 504가 나므로 명시
-# (요청 1건 최대 약 20초: 10초 x 2회)
-OPENAI_TIMEOUT_SECONDS = 10.0
-OPENAI_MAX_RETRIES = 1
+# SDK 기본값(요청당 10분)이면 응답이 없을 때 Lambda 제한시간까지 멈추므로 명시
+# (결과 처리는 웹훅과 분리된 비동기 호출에서 실행되어 API Gateway 29초 제한은 받지 않음)
+OPENAI_TIMEOUT_SECONDS = 60.0
+OPENAI_MAX_RETRIES = 2
 
 client = AsyncOpenAI(
     api_key=settings.OPENAI_API_KEY,

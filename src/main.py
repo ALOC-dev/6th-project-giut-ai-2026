@@ -4,14 +4,16 @@
 1. EventBridge 정기 호출 → 시립대/콘테스트코리아 파싱 후 텍스트 추출 배치 제출
    - EventBridge 규칙(cron): {"source": "aws.events", "time": "..."} 의 time 사용
    - EventBridge Scheduler: 대상 Input을 {"scheduled_time": "<aws.scheduler.scheduled-time>"}로 설정
-2. API Gateway POST /webhook/openai/text   → 텍스트 배치 결과 처리
-3. API Gateway POST /webhook/openai/images → 이미지 배치 결과 처리
+2. API Gateway POST /webhook/openai/text, /images → 서명 검증 후 결과 처리를 비동기 호출로 넘기고 바로 200
+3. 자기 자신 비동기 호출 {"task": "process_batch", ...} → 배치 결과 처리
+   (실패 시 예외 전파 → Lambda 비동기 재시도)
 """
 
 import asyncio
 from datetime import datetime
 import logging
 
+from api.batch_task import is_batch_task_event, run_batch_task
 from api.webhook import handle_webhook, is_api_gateway_event
 from config.settings import settings
 from services.batch_submitter import submit_extraction_batch
@@ -45,7 +47,10 @@ def _scheduled_time(event: dict) -> datetime:
 def lambda_handler(event: dict, context) -> dict:
     try:
         if is_api_gateway_event(event):
-            return _loop.run_until_complete(handle_webhook(event))
+            return _loop.run_until_complete(handle_webhook(event, context))
+
+        if is_batch_task_event(event):
+            return _loop.run_until_complete(run_batch_task(event))
 
         if _is_schedule_event(event):
             run_at = _scheduled_time(event)

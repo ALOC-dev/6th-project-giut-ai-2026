@@ -1,9 +1,8 @@
 """API Gateway로 들어온 OpenAI 배치 완료 웹훅(/webhook/openai/text, /images) 처리
 
 - 경로로 요청 종류(text/image)를 정하고, 종류별 서명 시크릿으로 웹훅 서명을 검증
-- batch.* 이벤트면 process_completed_batch(batch_id, 종류) 실행
-- 처리 중 예외가 나면 500을 반환해 OpenAI가 재전송하도록 함
-  (결과 처리 함수는 컨텍스트의 processed_at으로 중복 처리를 막음)
+- batch.* 이벤트면 결과 처리를 Lambda 비동기 호출로 넘기고 바로 200 응답 (api/batch_task.py)
+- 비동기 호출 요청이 실패하면 500을 반환해 OpenAI가 재전송하도록 함
 
 API Gateway REST API(v1)와 HTTP API(v2) 프록시 이벤트 형식을 모두 지원
 """
@@ -16,7 +15,7 @@ from typing import Any
 from openai import InvalidWebhookSignatureError
 
 from config.settings import settings
-from services.batch_result_processor import process_completed_batch
+from api.batch_task import enqueue_batch_task
 from llm import openai_client
 from llm.batch_webhooks import BATCH_WEBHOOK_PATHS, BatchRequestType
 
@@ -70,8 +69,11 @@ def match_route(path: str) -> BatchRequestType | None:
     return None
 
 
-async def handle_webhook(event: dict) -> dict:
-    """API Gateway 이벤트를 처리해 프록시 응답(dict) 반환"""
+async def handle_webhook(event: dict, context=None) -> dict:
+    """API Gateway 이벤트를 처리해 프록시 응답(dict) 반환
+
+    context: Lambda 컨텍스트 (비동기 호출할 자기 자신의 함수 ARN 확인용)
+    """
     path = _path(event)
     request_type = match_route(path)
     if request_type is None:
@@ -99,11 +101,11 @@ async def handle_webhook(event: dict) -> dict:
 
     batch_id = webhook_event.data.id
     try:
-        result = await process_completed_batch(batch_id, request_type)
+        enqueue_batch_task(context, batch_id, request_type, webhook_event.id)
     except Exception:
-        logger.exception("%s 배치 결과 처리 실패: %s", request_type, batch_id)
+        logger.exception("%s 배치 처리 요청 실패: %s", request_type, batch_id)
         return _response(
-            500, {"error": "batch processing failed", "batch_id": batch_id}
+            500, {"error": "failed to enqueue batch processing", "batch_id": batch_id}
         )
 
     return _response(
@@ -112,6 +114,6 @@ async def handle_webhook(event: dict) -> dict:
             "event_id": webhook_event.id,
             "event_type": webhook_event.type,
             "batch_id": batch_id,
-            "result": result,
+            "queued": True,
         },
     )
