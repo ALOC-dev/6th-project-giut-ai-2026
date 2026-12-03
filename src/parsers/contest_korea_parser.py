@@ -23,6 +23,7 @@ CATEGORY_MAPPINGS = {
     "사진•영상•영화제": [CategoryEnum.PHOTO_CONTENTS],
     "아이디어•건축•창업": [CategoryEnum.IDEA],
     "요리•뷰티•배우•오디션": [CategoryEnum.CULTURE_ARTS],
+    "The 다양한 분야": None,
 }
 
 
@@ -80,10 +81,53 @@ def _host_organization(value: str | None) -> str | None:
 
 
 def _total_prize_amount(prize: str | None) -> int | None:
-    if not prize:
+    prize = (prize or "").strip()
+    if not prize or prize == "없음":
         return None
     match = re.search(r"총\s*상금\s*[:：]?\s*([\d,]+)\s*만\s*원", prize)
     return int(match.group(1).replace(",", "")) * 10_000 if match else None
+
+
+def _prize_info(prize: str | None) -> str | None:
+    prize = (prize or "").strip()
+    if not prize or prize == "없음":
+        return None
+    # 상금(총상금 : 00만원 / 1위 : 00만원) → 괄호 안만
+    m = re.fullmatch(r"상\s*금\s*\((.*)\)", prize)
+    if m:
+        return m.group(1).strip()
+    # 기타 :... → '기타 :' 뒷부분만
+    m = re.fullmatch(r"기\s*타\s*[:：]\s*(.*)", prize)
+    if m:
+        return m.group(1).strip()
+    # 상금+상품(...), 상품(...), 상장 등은 그대로
+    return prize
+
+
+def _target_participants(target_text: str) -> TargetParticipantsEnum | None:
+    target_list = [t.strip() for t in target_text.split(",")]
+    if all(target in {"대학생", "대학원생"} for target in target_list):
+        return TargetParticipantsEnum.UNIV_ONLY
+    elif any(target in {"누구나", "대학생", "일반인"} for target in target_list):
+        return TargetParticipantsEnum.ALL
+    elif any(target.find("해당자") != -1 for target in target_list):
+        return None
+    else:
+        return TargetParticipantsEnum.NONE
+
+
+def _activity_kind(title: str) -> ActivityKindEnum | None:
+    for activity_kind in ActivityKindEnum:
+        if title.find(activity_kind.value) != -1:
+            return activity_kind
+    return None
+
+
+def _category(category: str, collect_source: str) -> list[CategoryEnum] | None:
+    if collect_source == "contest":
+        return CATEGORY_MAPPINGS[category]
+    elif collect_source == "activity":
+        return None
 
 
 def _detail(
@@ -142,30 +186,6 @@ def _detail(
     return full_text or None, image_links
 
 
-def _target_participants(target_text: str) -> TargetParticipantsEnum:
-    target_list = [t.strip() for t in target_text.split(",")]
-    if all(target in {"대학생", "대학원생"} for target in target_list):
-        return TargetParticipantsEnum.UNIV_ONLY
-    elif any(target in {"누구나", "대학생", "일반인"} for target in target_list):
-        return TargetParticipantsEnum.ALL
-    else:
-        return TargetParticipantsEnum.NONE
-
-
-def _activity_kind(title: str) -> ActivityKindEnum:
-    for activity_kind in ActivityKindEnum:
-        if title.find(activity_kind.value) != -1:
-            return activity_kind
-    return None
-
-
-def _category(category: str, collect_source: str) -> list[CategoryEnum] | None:
-    if collect_source == "contest":
-        return CATEGORY_MAPPINGS[category]
-    elif collect_source == "activity":
-        return None
-
-
 def parse_contest_korea_html(
     html: str | bytes, base_url: str, collect_source: str
 ) -> dict:
@@ -221,15 +241,12 @@ def parse_contest_korea_html(
             _text(field("주최기관", "주최", "주최 . 주관"))
         ),
         "target_participants": target_participants,
-        "is_for_enrolled_only": (
-            target_participants == TargetParticipantsEnum.UNIV_ONLY
-        ),
         "activity_kind": _activity_kind(title),
         "category": _category(category, collect_source),
         "application_start_at": application_start_at,
         "application_end_at": application_end_at,
         "total_prize_amount": _total_prize_amount(prize),
-        "prize": prize,
+        "prize_info": _prize_info(prize),
         "full_text": full_text,
         "main_image_link": main_image_link,
         "detail_image_links": detail_image_links,
@@ -250,34 +267,3 @@ def parse_contest_korea(url: str, timeout: float = 30) -> dict:
     collect_source = "contest" if int_gbn == "1" else "activity"
 
     return parse_contest_korea_html(response.content, response.url, collect_source)
-
-
-if __name__ == "__main__":
-    TEST_URLS = [
-        "https://www.contestkorea.com/sub/view.php?int_gbn=2&Txt_bcode=040110001&str_no=202604260001",
-        "https://www.contestkorea.com/sub/view.php?int_gbn=2&Txt_bcode=040110001&str_no=202610210029",
-        "https://www.contestkorea.com/sub/view.php?int_gbn=1&Txt_bcode=031610001&str_no=202608190008",
-        "https://www.contestkorea.com/sub/view.php?int_gbn=1&Txt_bcode=030210001&str_no=202608280052",
-        "https://www.contestkorea.com/sub/view.php?int_gbn=1&Txt_bcode=031210001&str_no=202608240062",
-        "https://www.contestkorea.com/sub/view.php?int_gbn=1&Txt_bcode=030210001&str_no=202608310026",
-        # hard negatives
-        "https://www.contestkorea.com/",
-        "https://www.contestkorea.com/sub/list.php?displayrow=12&int_gbn=1&Txt_bcode=030510001",
-    ]
-
-    # parser = argparse.ArgumentParser(description=__doc__)
-    # parser.add_argument("url", nargs="?", default=TEST_URL)
-    # args = parser.parse_args()
-    for url in TEST_URLS:
-        try:
-            print(
-                json.dumps(
-                    parse_contest_korea(url),
-                    ensure_ascii=False,
-                    indent=2,
-                    default=str,  # date 직렬화
-                )
-            )
-        except ValueError as e:
-            print(e)
-            continue
