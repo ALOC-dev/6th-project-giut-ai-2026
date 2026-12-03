@@ -48,5 +48,5 @@ jobs:
             GitHub 코멘트 외에 다른 방식으로 결과를 출력하지 마.
 
           claude_args: |
-            --max-turns 12
+            --max-turns 30
             --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
