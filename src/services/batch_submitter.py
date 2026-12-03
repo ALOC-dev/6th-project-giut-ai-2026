@@ -23,6 +23,7 @@ from llm.openai_client import EXTRACTION_REQUEST_PARAMS, client
 from llm.prompts import FIELDS_DESCRIPTION
 from sources import SOURCES, get_source
 from storage.batch_context import (
+    base64_retry_context_key,
     batch_context_key,
     image_batch_context_key,
     save_batch_context,
@@ -51,7 +52,8 @@ def image_request_line(
 ) -> dict:
     """이미지 필드 추출 요청 1건을 Batch API 입력 한 줄 형식으로 생성
 
-    배치에서는 이미지 로드 실패 시 Base64 재요청을 할 수 없으므로 URL만 전달
+    image_urls: 이미지 URL 또는 base64 데이터 URL
+    (처음에는 URL로 보내고, OpenAI가 이미지를 가져오지 못한 요청만 base64로 재시도)
     """
     return _request_line(
         custom_id,
@@ -252,6 +254,35 @@ async def submit_image_batch(
         "contexts": image_contexts,
     }
     batch_id = await _submit_batch("image", image_lines, context_s3_key, document)
+    return batch_id, context_s3_key
+
+
+async def submit_base64_image_batch(
+    image_document: dict,
+    image_context_key: str,
+    retry_contexts: dict[str, dict],
+    retry_lines: list[dict],
+) -> tuple[str, str]:
+    """이미지 URL을 가져오지 못한 요청을 base64 이미지로 다시 만들어 이미지 배치로 제출
+
+    S3 컨텍스트 문서({이미지 컨텍스트 키}_b64.json) 구성: 이미지 배치 문서와 같고 아래 항목 추가
+        image_context_key: 짝이 되는 이미지 배치 컨텍스트 키
+        base64_retry: True (이 배치에서 또 실패하면 재시도하지 않고 텍스트 단계 값으로 전송)
+
+    반환값: (batch_id, base64 재시도 컨텍스트 키)
+    """
+    context_s3_key = base64_retry_context_key(image_context_key)
+    document = {
+        "window_start": image_document.get("window_start"),
+        "window_end": image_document.get("window_end"),
+        "text_context_key": image_document.get("text_context_key"),
+        "image_context_key": image_context_key,
+        "base64_retry": True,
+        "batch_id": None,
+        "input_file_id": None,
+        "contexts": retry_contexts,
+    }
+    batch_id = await _submit_batch("image", retry_lines, context_s3_key, document)
     return batch_id, context_s3_key
 
 

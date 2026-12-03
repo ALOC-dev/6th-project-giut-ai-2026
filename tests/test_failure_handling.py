@@ -111,7 +111,7 @@ def test_backend_does_not_retry_client_errors(backend):
 
 
 def test_backend_gives_up_after_max_attempts(backend):
-    backend.outcomes.extend([502, 502, 201])
+    backend.outcomes.extend([502] * backend_client.MAX_ATTEMPTS + [201])
     with pytest.raises(requests.HTTPError):
         backend_client.post_competition([{"title": "a"}], "key")
     assert len(backend.calls) == backend_client.MAX_ATTEMPTS

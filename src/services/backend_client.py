@@ -17,8 +17,8 @@ _competition_list_adapter = TypeAdapter(list[CompetitionBatchRequest])
 
 # 일시적 오류로 보고 재시도할 상태 코드 (그 외 4xx는 재시도해도 같으므로 바로 실패)
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-# 웹훅 경로(API Gateway 29초 제한) 안에서 끝나도록 최대 2회 시도 (약 21초)
-MAX_ATTEMPTS = 2
+# 결과 처리는 웹훅과 분리된 비동기 호출에서 실행되므로 Lambda 제한시간 안에서 최대 3회 시도
+MAX_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 1.0
 
 
@@ -26,7 +26,7 @@ def post_competition(
     extracted_fields: list[Mapping[str, Any]],
     x_ai_api_key: str,
     *,
-    timeout: float = 10.0,
+    timeout: float = 30.0,
     max_attempts: int = MAX_ATTEMPTS,
 ) -> requests.Response:
     """추출된 필드를 list[CompetitionBatchRequest] 형식으로 검증 후 전송

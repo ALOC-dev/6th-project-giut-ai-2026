@@ -33,8 +33,10 @@ from llm.prompts import FIELDS_DESCRIPTION
 from services.batch_submitter import (
     image_request_line,
     resubmit_batch,
+    submit_base64_image_batch,
     submit_image_batch,
 )
+from services.image_base64_retry import build_base64_requests, is_image_fetch_error
 from storage.batch_context import load_batch_context, save_batch_context
 from storage.collector_state import save_collector_state
 from utils.log_handler import write_gpt_usage_log
@@ -521,6 +523,47 @@ def merge_image_batch_results(
     return competitions
 
 
+async def _retry_image_fetch_failures(
+    context_s3_key: str, document: dict, contexts: dict[str, dict], outputs: list[dict]
+) -> set[str]:
+    """이미지 로드 오류인 페이지를 base64 이미지로 다시 만들어 재시도 배치로 제출
+
+    - base64 재시도 배치의 결과면 다시 재시도하지 않음 (텍스트 단계 값으로 전송)
+    - 이전 처리에서 이미 제출했으면(이후 단계 실패로 재처리) 다시 제출하지 않음
+    반환값: 재시도 배치로 넘겨 이번 전송에서 제외할 custom_id
+    """
+    if document.get("base64_retry"):
+        return set()
+    if document.get("base64_batch_id"):
+        return set(document.get("base64_custom_ids", []))
+
+    fetch_failed = {
+        line["custom_id"]: contexts[line["custom_id"]]
+        for line in outputs
+        if line.get("custom_id") in contexts and is_image_fetch_error(line)
+    }
+    if not fetch_failed:
+        return set()
+    logger.warning(
+        "이미지 로드 실패 %d건, base64로 재시도: %s",
+        len(fetch_failed),
+        ", ".join(fetch_failed),
+    )
+
+    retry_contexts, retry_lines = await build_base64_requests(fetch_failed)
+    if not retry_lines:
+        return set()
+    batch_id, retry_context_key = await submit_base64_image_batch(
+        document, context_s3_key, retry_contexts, retry_lines
+    )
+    # 이후 단계 실패로 재처리될 때 다시 제출하지 않도록 기록
+    document["base64_batch_id"] = batch_id
+    document["base64_context_s3_key"] = retry_context_key
+    document["base64_custom_ids"] = list(retry_contexts)
+    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    return set(retry_contexts)
+
+
 async def process_image_batch_results(
     batch_output: str | Iterable[dict],
     context_s3_key: str,
@@ -529,20 +572,31 @@ async def process_image_batch_results(
     """이미지 배치 응답을 이미지 컨텍스트와 합쳐 백엔드로 전송
 
     batch_output: 배치 출력 파일 내용(JSONL 문자열) 또는 줄 단위 dict 목록
-    context_s3_key: 이미지 배치 metadata의 context_s3_key
+    context_s3_key: 이미지 배치(또는 base64 재시도 배치) metadata의 context_s3_key
     batch_created_at: 배치 생성 시각(unix 초, 사용량 로그용)
     이미 처리 완료된 컨텍스트면 아무것도 하지 않음 (웹훅 중복 수신 대비)
+    이미지 로드에 실패한 페이지는 base64 재시도 배치로 넘기고 이번 전송에서 제외
+    (base64 재시도 배치에서 또 실패하면 텍스트 단계 값으로 전송)
 
-    반환값: total(이미지 요청 페이지 수), sent(전송 건수), context_s3_key
+    반환값: total(이미지 요청 페이지 수), sent(전송 건수), failed, backend_error,
+        base64_retry_requests(base64로 재시도한 페이지 수), base64_batch_id, context_s3_key
     """
     document = await asyncio.to_thread(load_batch_context, context_s3_key)
     if document.get("processed_at"):
         logger.info("이미 처리된 이미지 배치 컨텍스트: %s", context_s3_key)
         return {"skipped": "already_processed", "context_s3_key": context_s3_key}
     contexts = document.get("contexts", {})
+    outputs = list(_iter_output_lines(batch_output))
+
+    # 이미지를 가져오지 못한 페이지는 base64 재시도 배치로 넘기고 이번 전송에서 제외
+    retry_ids = await _retry_image_fetch_failures(
+        context_s3_key, document, contexts, outputs
+    )
+    merge_contexts = {k: v for k, v in contexts.items() if k not in retry_ids}
+    merge_outputs = [line for line in outputs if line.get("custom_id") not in retry_ids]
 
     failed: dict[str, str] = {}
-    competitions = merge_image_batch_results(contexts, batch_output, failed)
+    competitions = merge_image_batch_results(merge_contexts, merge_outputs, failed)
 
     sent = await _post_once(context_s3_key, document, competitions)
     if competitions and sent:
@@ -557,7 +611,7 @@ async def process_image_batch_results(
     await _mark_processed(context_s3_key, document)
     _report_failures("이미지", context_s3_key, failed)
     log_batch_usage(
-        batch_output, contexts, "image", document.get("batch_id"), batch_created_at
+        outputs, contexts, "image", document.get("batch_id"), batch_created_at
     )
 
     return {
@@ -565,6 +619,8 @@ async def process_image_batch_results(
         "sent": len(competitions) if sent else 0,
         "failed": len(failed),
         "backend_error": (document.get("backend_error") or {}).get("status_code"),
+        "base64_retry_requests": len(retry_ids),
+        "base64_batch_id": document.get("base64_batch_id"),
         "context_s3_key": context_s3_key,
     }
 

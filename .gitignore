@@ -8,12 +8,8 @@
 .env
 tmp/
 
-data/backup/
-data/images/test/**
-data/images/train/**
-!data/images/**/*.json
-
-*.csv
-
 # 임시 (배포관련)
 .github/workflows/
+
+# Lambda 배포 빌드 결과물 (scripts/build_lambda.py)
+build/
