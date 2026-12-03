@@ -167,7 +167,7 @@ def _merge_fields(context: dict) -> dict:
         # 콘테스트코리아 대표 이미지가 없으면 빈 문자열이 들어오므로 제외
         fields["images"] = [url for url in fields["images"] if url]
 
-    check_valid_activity_after_text(fields)
+    check_valid_activity(fields)
     return fields
 
 
@@ -182,44 +182,23 @@ def _finalize_competition(fields: dict) -> dict:
     return fields
 
 
-def check_valid_activity_after_text(extracted_fields: dict):
-    """참여할 수 없는 활동이거나 팀 참가가 불가능한 경우 필터링 함수"""
+def check_valid_activity(extracted_fields: dict):
+    """부적합 공모전 필터링 함수 (활동 종류, 참가 대상이 부적절하거나 마감일이 지난 경우)"""
     application_end_at = extracted_fields.get("application_end_at", None)
     target_participants = extracted_fields.get("target_participants", None)
     activity_kind = extracted_fields.get("activity_kind", None)
-    is_team = extracted_fields.get("is_team", None)
 
     error_message = ""
 
-    if (
+    if activity_kind == ActivityKindEnum.INVALID_ACTIVITY:
+        error_message = "공모전 및 대외활동에 해당하지 않습니다."
+    elif target_participants == TargetParticipantsEnum.NONE:
+        error_message = "대학(원)생이 참가할 수 없는 활동입니다."
+    elif (
         application_end_at is not None
         and application_end_at < datetime.now(settings.TIMEZONE).date()
     ):
         error_message = "마감일이 지난 활동입니다."
-    elif target_participants == TargetParticipantsEnum.NONE:
-        error_message = "대학(원)생이 참가할 수 없는 활동입니다."
-    elif activity_kind == ActivityKindEnum.INVALID_ACTIVITY:
-        error_message = "공모전 및 대외활동에 해당하지 않습니다."
-    elif is_team == False:
-        error_message = "팀으로 참가할 수 없는 활동입니다."
-
-    if error_message:
-        logger.debug("[필터링됨] %s", extracted_fields)
-        raise InvalidContestError(error_message)
-
-
-def check_valid_activity_after_image(extracted_fields: dict):
-    check_valid_activity_after_text(extracted_fields)
-
-    application_end_at = extracted_fields.get("application_end_at", None)
-    is_team = extracted_fields.get("is_team", None)
-
-    error_message = ""
-
-    if not application_end_at:
-        error_message = "신청 마감일 정보를 찾을 수 없습니다."
-    elif not is_team:
-        error_message = "팀으로 참가할 수 없는 활동입니다."
 
     if error_message:
         logger.debug("[필터링됨] %s", extracted_fields)
@@ -473,8 +452,7 @@ def merge_image_batch_results(
     """텍스트 단계 필드에 이미지 배치 응답 중 값이 있는 필드만 덮어써 전송할 공모전 목록 반환
 
     - collector.py와 같이 이미지 추출이 실패해도 텍스트 단계 필드만으로 전송
-    - 이미지로 새로 채운 값에 대해 텍스트 기준 필터링만 다시 적용
-      (check_valid_activity_after_image는 사용하지 않음)
+    - 이미지로 새로 채운 값에 대해 필터링 다시 적용
     """
     responses = {}
     for line in _iter_output_lines(batch_output):
@@ -509,7 +487,7 @@ def merge_image_batch_results(
                     exc,
                 )
 
-            check_valid_activity_after_text(fields)
+            check_valid_activity(fields)
             competitions.append(_finalize_competition(fields))
         except InvalidContestError as exc:
             logger.info("필터링됨: %s (%s)", source_url, exc)
@@ -689,12 +667,12 @@ async def _handle_unfinished_batch(
         이미지: 받은 결과만 반영하고 나머지는 텍스트 단계 값으로 전송
     - 버려지는 일부 결과도 토큰은 과금되므로 사용량 로그는 기록
     """
-    logger.error(
-        "완료되지 않은 %s 배치: %s (%s)", request_type, batch.id, batch.status
-    )
+    logger.error("완료되지 않은 %s 배치: %s (%s)", request_type, batch.id, batch.status)
     document = await asyncio.to_thread(load_batch_context, context_s3_key)
     if document.get("processed_at") or document.get("abandoned_at"):
-        logger.info("이미 처리가 끝난 %s 배치 컨텍스트: %s", request_type, context_s3_key)
+        logger.info(
+            "이미 처리가 끝난 %s 배치 컨텍스트: %s", request_type, context_s3_key
+        )
         return {"skipped": "already_processed", "context_s3_key": context_s3_key}
     if document.get("batch_id") not in (None, batch.id):
         # 웹훅 중복 수신: 이미 재제출해 문서의 batch_id가 새 배치로 바뀐 경우
@@ -728,4 +706,8 @@ async def _handle_unfinished_batch(
     document["abandoned_at"] = datetime.now(settings.TIMEZONE)
     await asyncio.to_thread(save_batch_context, context_s3_key, document)
     log_batch_usage(lines, contexts, request_type, batch.id, batch.created_at)
-    return {"abandoned": batch.id, "status": batch.status, "context_s3_key": context_s3_key}
+    return {
+        "abandoned": batch.id,
+        "status": batch.status,
+        "context_s3_key": context_s3_key,
+    }

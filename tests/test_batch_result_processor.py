@@ -125,9 +125,7 @@ class FakeEnv:
             monkeypatch.setattr(module, "save_batch_context", self.save)
         monkeypatch.setattr(processor, "load_batch_context", self.load)
         monkeypatch.setattr(processor, "post_competition", post)
-        monkeypatch.setattr(
-            processor, "save_collector_state", self.state_saves.append
-        )
+        monkeypatch.setattr(processor, "save_collector_state", self.state_saves.append)
         monkeypatch.setattr(submitter, "ensure_batch_webhook", ensure)
         monkeypatch.setattr(
             processor,
@@ -344,7 +342,9 @@ def test_process_batch_results_saves_legacy_last_str_nos(env):
     document["last_str_nos"] = legacy
     env.store[TEXT_KEY] = document
 
-    asyncio.run(processor.process_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY))
+    asyncio.run(
+        processor.process_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
+    )
 
     assert env.state_saves == [{"contest_korea": legacy}]
 
@@ -448,7 +448,6 @@ def test_process_image_batch_results(env):
     assert filled["summary"] == "요약1"
     assert filled["urls"][0]["type"] == "SOURCE_ORIGINAL"
 
-    # check_valid_activity_after_image를 적용하지 않으므로 마감일 없이도 전송
     fallback = by_title["이미지실패"]
     assert fallback["application_end_at"] is None
     assert fallback["category"] == [CategoryEnum.ETC]
@@ -604,10 +603,14 @@ def test_unfinished_image_batch_resubmits_then_falls_back(env, status):
 
 def test_in_progress_batch_is_skipped(env):
     env.add_batch(
-        "b-run", {"request_type": "image", "context_s3_key": IMAGE_KEY}, "", "finalizing"
+        "b-run",
+        {"request_type": "image", "context_s3_key": IMAGE_KEY},
+        "",
+        "finalizing",
     )
     assert asyncio.run(processor.process_completed_batch("b-run", "image")) is None
     assert env.posted == []
+
 
 def _http_error(status_code: int) -> requests.HTTPError:
     response = requests.Response()
@@ -704,18 +707,39 @@ def fetch_error_line(custom_id: str) -> dict:
             {
                 "response": {
                     "status_code": 400,
-                    "body": {"error": {"code": None, "message": "Timeout while downloading"}},
+                    "body": {
+                        "error": {"code": None, "message": "Timeout while downloading"}
+                    },
                 }
             },
             True,
         ),
-        ({"response": {"status_code": 400, "body": {"error": {"code": "invalid_image"}}}}, True),
         (
-            {"response": {"status_code": 400, "body": {"error": {"code": "context_length_exceeded"}}}},
+            {
+                "response": {
+                    "status_code": 400,
+                    "body": {"error": {"code": "invalid_image"}},
+                }
+            },
+            True,
+        ),
+        (
+            {
+                "response": {
+                    "status_code": 400,
+                    "body": {"error": {"code": "context_length_exceeded"}},
+                }
+            },
             False,
         ),
         (ok_line("a", FULL), False),
-        ({"error": {"code": "batch_expired", "message": "expired"}, "response": None}, False),
+        (
+            {
+                "error": {"code": "batch_expired", "message": "expired"},
+                "response": None,
+            },
+            False,
+        ),
     ],
 )
 def test_is_image_fetch_error(line, expected):
@@ -751,14 +775,20 @@ def test_image_fetch_failure_is_retried_with_base64(env, base64_images):
     _prepare_image_document(env)
     batches_before = len(env.created_batches)
 
-    result = asyncio.run(processor.process_image_batch_results(_image_output(env), IMAGE_KEY))
+    result = asyncio.run(
+        processor.process_image_batch_results(_image_output(env), IMAGE_KEY)
+    )
 
     # uos-2는 재시도 배치로 넘어가 이번 전송에서 제외, uos-3은 마감 지나 필터링
     assert result["sent"] == 1 and result["base64_retry_requests"] == 1
     assert [c["title"] for c in env.posted[-1]] == ["이미지로채움"]
     assert len(env.created_batches) == batches_before + 1
     created = env.created_batches[-1]
-    assert created["metadata"] == {**created["metadata"], "request_type": "image", "context_s3_key": B64_KEY}
+    assert created["metadata"] == {
+        **created["metadata"],
+        "request_type": "image",
+        "context_s3_key": B64_KEY,
+    }
     (line,) = [json.loads(row) for row in env.uploaded[-1].splitlines()]
     assert line["custom_id"] == "uos-2"
     assert line["body"]["messages"][1]["content"] == [
@@ -773,7 +803,9 @@ def test_image_fetch_failure_is_retried_with_base64(env, base64_images):
 
     # base64 재시도에서도 실패하면 더 재시도하지 않고 텍스트 단계 값으로 전송
     result = asyncio.run(
-        processor.process_image_batch_results(jsonl([fetch_error_line("uos-2")]), B64_KEY)
+        processor.process_image_batch_results(
+            jsonl([fetch_error_line("uos-2")]), B64_KEY
+        )
     )
     assert result["sent"] == 1 and result["base64_retry_requests"] == 0
     assert [c["title"] for c in env.posted[-1]] == ["이미지실패"]
@@ -785,7 +817,9 @@ def test_unconvertible_images_fall_back_to_text_fields(env, base64_images):
     base64_images.add("c.png")
     batches_before = len(env.created_batches)
 
-    result = asyncio.run(processor.process_image_batch_results(_image_output(env), IMAGE_KEY))
+    result = asyncio.run(
+        processor.process_image_batch_results(_image_output(env), IMAGE_KEY)
+    )
 
     assert result["base64_retry_requests"] == 0
     assert sorted(c["title"] for c in env.posted[-1]) == ["이미지로채움", "이미지실패"]
@@ -797,7 +831,9 @@ def test_oversized_base64_request_falls_back(env, base64_images, monkeypatch):
     _prepare_image_document(env)
     batches_before = len(env.created_batches)
 
-    result = asyncio.run(processor.process_image_batch_results(_image_output(env), IMAGE_KEY))
+    result = asyncio.run(
+        processor.process_image_batch_results(_image_output(env), IMAGE_KEY)
+    )
 
     assert result["base64_retry_requests"] == 0 and result["sent"] == 2
     assert len(env.created_batches) == batches_before
