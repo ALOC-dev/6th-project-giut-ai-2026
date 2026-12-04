@@ -125,7 +125,7 @@ def _activity_kind(title: str) -> ActivityKindEnum | None:
 
 def _category(category: str, collect_source: str) -> list[CategoryEnum] | None:
     if collect_source == "contest":
-        return CATEGORY_MAPPINGS[category]
+        return CATEGORY_MAPPINGS.get(category)
     elif collect_source == "activity":
         return None
 

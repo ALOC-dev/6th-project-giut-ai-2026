@@ -27,7 +27,7 @@ CONTEST_KOREA_FILTERS = {  # 공모전 검색 조건
     "Txt_code1[0]": "26",  # 누구나
     "Txt_code1[1]": "30",  # 대학생
     "Txt_code1[2]": "76",  # 대학원생
-    "Txt_code1[2]": "59",  # 해당자
+    "Txt_code1[3]": "59",  # 해당자
     "Txt_area[0]": "75",  # 전국
     "Txt_area[1]": "97",  # 온라인
     "Txt_area[2]": "31",  # 서울
