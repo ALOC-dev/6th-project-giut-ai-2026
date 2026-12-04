@@ -27,6 +27,7 @@ CONTEST_KOREA_FILTERS = {  # 공모전 검색 조건
     "Txt_code1[0]": "26",  # 누구나
     "Txt_code1[1]": "30",  # 대학생
     "Txt_code1[2]": "76",  # 대학원생
+    "Txt_code1[3]": "59",  # 해당자
     "Txt_area[0]": "75",  # 전국
     "Txt_area[1]": "97",  # 온라인
     "Txt_area[2]": "31",  # 서울
@@ -126,12 +127,16 @@ class ContestKoreaSource(Source):
         names = list(CONTEST_KOREA_LISTS)
         url_lists = await asyncio.gather(
             *(
-                _contest_korea_detail_urls(CONTEST_KOREA_LISTS[name], last_str_nos[name])
+                _contest_korea_detail_urls(
+                    CONTEST_KOREA_LISTS[name], last_str_nos[name]
+                )
                 for name in names
             )
         )
         new_last_str_nos = {
-            name: max([last_str_nos[name], *(contest_korea_str_no(url) for url in urls)])
+            name: max(
+                [last_str_nos[name], *(contest_korea_str_no(url) for url in urls)]
+            )
             for name, urls in zip(names, url_lists)
         }
         detail_urls = list(dict.fromkeys(url for urls in url_lists for url in urls))
