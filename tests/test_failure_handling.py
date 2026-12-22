@@ -10,7 +10,7 @@ import pytest
 import requests
 
 from services import backend_client
-from services import batch_jobs
+from services.batch import jobs as batch_jobs
 from storage import collector_state
 
 
@@ -98,7 +98,7 @@ def backend(monkeypatch):
 )
 def test_backend_retries_transient_errors(backend, first):
     backend.outcomes.extend([first, 201])
-    response = backend_client.post_competition([{"title": "a"}], "key")
+    response = backend_client.post_competitions([{"title": "a"}], "key")
     assert response.status_code == 201
     assert len(backend.calls) == 2
 
@@ -106,14 +106,14 @@ def test_backend_retries_transient_errors(backend, first):
 def test_backend_does_not_retry_client_errors(backend):
     backend.outcomes.extend([400, 201])
     with pytest.raises(requests.HTTPError):
-        backend_client.post_competition([{"title": "a"}], "key")
+        backend_client.post_competitions([{"title": "a"}], "key")
     assert len(backend.calls) == 1
 
 
 def test_backend_gives_up_after_max_attempts(backend):
     backend.outcomes.extend([502] * backend_client.MAX_ATTEMPTS + [201])
     with pytest.raises(requests.HTTPError):
-        backend_client.post_competition([{"title": "a"}], "key")
+        backend_client.post_competitions([{"title": "a"}], "key")
     assert len(backend.calls) == backend_client.MAX_ATTEMPTS
 
 

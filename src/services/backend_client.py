@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 
 from api.dto import CompetitionBatchRequest
 from config.settings import settings
-from utils.log_handler import write_backend_request_log
+from storage.log_store import write_backend_request_log
 
 COMPETITIONS_API_URL = settings.COMPETITIONS_API_URL
 logger = logging.getLogger(__name__)
@@ -22,9 +22,9 @@ MAX_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 1.0
 
 
-def post_competition(
-    extracted_fields: list[Mapping[str, Any]],
-    x_ai_api_key: str,
+def post_competitions(
+    competitions: list[Mapping[str, Any]],
+    api_key: str,
     *,
     timeout: float = 30.0,
     max_attempts: int = MAX_ATTEMPTS,
@@ -34,15 +34,15 @@ def post_competition(
     - 연결 오류·타임아웃, 429, 5xx는 재시도 (시도마다 요청 로그 기록)
     - 그 외 4xx는 재시도 없이 실패
     """
-    if not x_ai_api_key or not x_ai_api_key.strip():
+    if not api_key or not api_key.strip():
         raise ValueError("X-AI-API-Key must be provided")
 
-    competitions = _competition_list_adapter.validate_python(extracted_fields)
-    payload = _competition_list_adapter.dump_python(competitions, mode="json")
+    validated = _competition_list_adapter.validate_python(competitions)
+    payload = _competition_list_adapter.dump_python(validated, mode="json")
 
     for attempt in range(1, max_attempts + 1):
         try:
-            response = _send(payload, x_ai_api_key.strip(), timeout)
+            response = _send(payload, api_key.strip(), timeout)
         except requests.RequestException as exc:
             if attempt == max_attempts:
                 raise
@@ -68,7 +68,7 @@ def post_competition(
     raise AssertionError("unreachable")
 
 
-def _send(payload: list[dict], x_ai_api_key: str, timeout: float) -> requests.Response:
+def _send(payload: list[dict], api_key: str, timeout: float) -> requests.Response:
     """요청 1회 전송 및 요청 로그 기록"""
     sent_at = datetime.now(settings.TIMEZONE)
     response = None
@@ -77,7 +77,7 @@ def _send(payload: list[dict], x_ai_api_key: str, timeout: float) -> requests.Re
         response = requests.post(
             COMPETITIONS_API_URL,
             json=payload,
-            headers={"X-AI-API-Key": x_ai_api_key},
+            headers={"X-AI-API-Key": api_key},
             timeout=timeout,
         )
         return response

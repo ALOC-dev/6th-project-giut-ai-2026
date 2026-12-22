@@ -1,6 +1,6 @@
 """이미지 배치에서 OpenAI가 이미지 URL을 가져오지 못한 요청을 base64 데이터 URL로 다시 만드는 기능
 
-- 이미지 배치 결과 중 이미지 로드 오류인 줄만 골라 이미지를 직접 다운로드해 base64로 변환
+- 이미지 배치 결과 중 이미지 로드 오류인 줄(batch.output.is_image_fetch_error)만 골라 이미지를 직접 다운로드해 base64로 변환
 - 변환에 성공한 이미지만 담아 새 요청 줄 생성 (일부 이미지만 실패하면 성공한 이미지만 전송)
 - 이미지를 하나도 변환하지 못했거나 크기 제한을 넘는 페이지는 재시도하지 않음 (텍스트 단계 값으로 전송)
 """
@@ -9,13 +9,10 @@ import asyncio
 import json
 import logging
 
-from services.batch_requests import image_request_line
+from services.batch.request_lines import image_request_line
 from utils.image import to_base64_data_url
 
 logger = logging.getLogger(__name__)
-
-# OpenAI가 이미지 URL을 가져오거나 해석하지 못했을 때 반환하는 에러 코드
-IMAGE_FETCH_ERROR_CODES = {"invalid_image_url", "invalid_image_format", "invalid_image"}
 
 # Batch API 입력 파일 제한(200MB)에 여유를 둔 재시도 배치 전체 크기 상한
 MAX_BATCH_BYTES = 150 * 1024 * 1024
@@ -23,17 +20,6 @@ MAX_BATCH_BYTES = 150 * 1024 * 1024
 MAX_REQUEST_BYTES = 40 * 1024 * 1024
 # 이미지 다운로드·변환 동시 실행 수
 CONVERT_CONCURRENCY = 8
-
-
-def is_image_fetch_error(line: dict) -> bool:
-    """배치 출력 한 줄이 이미지 로드 실패로 인한 오류인지 판별"""
-    response = line.get("response") or {}
-    error = line.get("error") or {}
-    if response.get("status_code") not in (None, 200):
-        error = (response.get("body") or {}).get("error") or error
-    code = error.get("code")
-    message = str(error.get("message") or "").lower()
-    return code in IMAGE_FETCH_ERROR_CODES or "downloading" in message
 
 
 async def build_base64_requests(

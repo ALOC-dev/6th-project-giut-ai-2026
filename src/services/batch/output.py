@@ -1,0 +1,141 @@
+"""OpenAI Batch API 출력 파일(JSONL) 해석 (텍스트/이미지 단계 공통)
+
+- 출력 줄 순회, 구조화 응답 검증, 에러 코드 판별
+- 줄별 토큰 사용량 기록
+"""
+
+from datetime import datetime
+import json
+import logging
+from typing import Iterable
+
+from openai.types import CompletionUsage
+from pydantic import ValidationError
+
+from common.types import BatchRequestType
+from config.settings import settings
+from llm.dto import ExtractedFields
+from storage.log_store import write_gpt_usage_log
+
+logger = logging.getLogger(__name__)
+
+# OpenAI가 이미지 URL을 가져오거나 해석하지 못했을 때 반환하는 에러 코드
+IMAGE_FETCH_ERROR_CODES = {"invalid_image_url", "invalid_image_format", "invalid_image"}
+
+
+class BatchResponseError(Exception):
+    """배치 응답 한 줄이 실패했거나 형식에 맞지 않을 때 발생하는 예외"""
+
+
+def iter_output_lines(batch_output: str | Iterable[dict]) -> Iterable[dict]:
+    """JSONL 문자열 또는 이미 파싱된 줄 목록을 dict 단위로 반환"""
+    if isinstance(batch_output, str):
+        for line in batch_output.splitlines():
+            if line.strip():
+                yield json.loads(line)
+    else:
+        yield from batch_output
+
+
+def index_by_custom_id(
+    batch_output: str | Iterable[dict], contexts: dict[str, dict]
+) -> dict[str, dict]:
+    """컨텍스트에 있는 custom_id의 응답 줄만 custom_id별로 모음"""
+    responses = {}
+    for line in iter_output_lines(batch_output):
+        custom_id = line.get("custom_id")
+        if custom_id not in contexts:
+            logger.warning("컨텍스트에 없는 custom_id 응답 무시: %s", custom_id)
+            continue
+        responses[custom_id] = line
+    return responses
+
+
+def parse_response_line(line: dict, keys: list[str]) -> dict:
+    """배치 출력 한 줄에서 구조화 응답을 꺼내 SelectedExtractedFields로 검증
+
+    반환값의 Enum·날짜는 파이썬 객체로 변환됨
+    """
+    if line.get("error"):
+        raise BatchResponseError(f"배치 요청 실패: {line['error']}")
+
+    response = line.get("response") or {}
+    if response.get("status_code") != 200:
+        raise BatchResponseError(
+            f"응답 상태 코드 오류 ({response.get('status_code')}): {response.get('body')}"
+        )
+
+    choice = response["body"]["choices"][0]
+    message = choice["message"]
+    if message.get("refusal"):
+        raise BatchResponseError(f"모델이 응답을 거부함: {message['refusal']}")
+    if choice.get("finish_reason") != "stop":
+        raise BatchResponseError(f"응답이 완료되지 않음: {choice.get('finish_reason')}")
+
+    model = ExtractedFields.select_fields(keys)
+    try:
+        return model.model_validate_json(message["content"]).to_dict()
+    except ValidationError as exc:
+        raise BatchResponseError(f"응답 형식 오류: {exc}") from exc
+
+
+def _line_error_type(line: dict) -> str | None:
+    """실패한 응답 줄의 에러 코드 (성공이면 None)"""
+    if line.get("error"):
+        return (line["error"] or {}).get("code") or "batch_error"
+    response = line.get("response") or {}
+    status_code = response.get("status_code")
+    if status_code != 200:
+        body = response.get("body") or {}
+        return (body.get("error") or {}).get("code") or f"http_{status_code}"
+    return None
+
+
+def is_image_fetch_error(line: dict) -> bool:
+    """배치 출력 한 줄이 이미지 로드 실패로 인한 오류인지 판별"""
+    response = line.get("response") or {}
+    error = line.get("error") or {}
+    if response.get("status_code") not in (None, 200):
+        error = (response.get("body") or {}).get("error") or error
+    code = error.get("code")
+    message = str(error.get("message") or "").lower()
+    return code in IMAGE_FETCH_ERROR_CODES or "downloading" in message
+
+
+def _from_timestamp(value: int | None) -> datetime | None:
+    return datetime.fromtimestamp(value, settings.TIMEZONE) if value else None
+
+
+def log_batch_usage(
+    batch_output: str | Iterable[dict],
+    contexts: dict[str, dict],
+    request_type: BatchRequestType,
+    batch_id: str | None,
+    batch_created_at: int | None = None,
+) -> None:
+    """배치 출력 줄별 토큰 사용량을 GPT 사용량 로그에 기록 (S3 업로드는 flush_logs()에서 수행)
+
+    - started_at: 배치 생성 시각, ended_at: 응답 생성 시각(body.created)
+    - 기록 실패는 결과 처리에 영향을 주지 않도록 로그만 남김
+    """
+    started_at = _from_timestamp(batch_created_at)
+    for line in iter_output_lines(batch_output):
+        try:
+            custom_id = line.get("custom_id")
+            body = (line.get("response") or {}).get("body") or {}
+            usage = body.get("usage")
+            error_type = _line_error_type(line)
+            write_gpt_usage_log(
+                CompletionUsage.model_validate(usage) if usage else None,
+                source_url=(contexts.get(custom_id) or {}).get("source_url"),
+                request_type=request_type,
+                model=body.get("model") or settings.OPENAI_MODEL,
+                started_at=started_at,
+                ended_at=_from_timestamp(body.get("created")),
+                status="error" if error_type else "success",
+                error_type=error_type,
+                batch_id=batch_id,
+                custom_id=custom_id,
+            )
+        except Exception:
+            logger.exception("배치 사용량 기록 실패: %s", line.get("custom_id"))

@@ -1,8 +1,8 @@
 """정기 수집 진입점: 등록된 사이트를 파싱해 텍스트 필드 추출 요청을 배치로 제출
 
 - 사이트별 수집/요청 생성은 sources/, 여기서는 공통 흐름만 처리
-- 배치 생성·컨텍스트 저장은 batch_jobs, 요청 줄 생성은 batch_requests
-- 이미지 배치는 텍스트 결과 처리 후 batch_result_processor에서 제출
+- 배치 생성·컨텍스트 저장은 batch.jobs, 요청 줄 생성은 batch.request_lines
+- 이미지 배치는 텍스트 결과 처리 후 pipeline.text_stage에서 제출
 """
 
 import asyncio
@@ -10,11 +10,11 @@ from datetime import datetime, timedelta
 import logging
 
 from config.settings import settings
-from services.batch_jobs import submit_batch
-from services.batch_requests import text_request_line
-from services.batch_result_processor import process_batch_results
+from services.batch.jobs import submit_batch
+from services.batch.request_lines import text_request_line
+from services.pipeline.text_stage import process_text_batch_results
 from sources import SOURCES
-from storage.batch_context import batch_context_key, save_batch_context
+from storage.batch_context import save_batch_context, text_batch_context_key
 from storage.collector_state import load_collector_state
 
 logger = logging.getLogger(__name__)
@@ -51,7 +51,7 @@ async def _collect_all(
     return pages, new_states
 
 
-async def submit_extraction_batch(run_at: datetime) -> dict:
+async def run_scheduled_collection(run_at: datetime) -> dict:
     """등록된 사이트를 파싱해 텍스트 필드 추출 요청을 배치로 제출
 
     run_at: 이번 수집 예정 시각 (EventBridge Scheduler의 scheduled-time, 시간대 포함)
@@ -103,7 +103,7 @@ async def submit_extraction_batch(run_at: datetime) -> dict:
         if line is not None:
             lines.append(line)
 
-    context_s3_key = batch_context_key(end)
+    context_s3_key = text_batch_context_key(end)
     document = {
         "window_start": start,
         "window_end": end,
@@ -128,7 +128,7 @@ async def submit_extraction_batch(run_at: datetime) -> dict:
     if not lines and contexts:
         # 배치가 없으면 웹훅이 오지 않으므로 파서 값만으로 바로 결과 처리
         # (현재는 summary를 항상 요청하므로 발생하지 않지만, 처리 누락·수집 상태 정체 방지용)
-        processed = await process_batch_results([], context_s3_key)
+        processed = await process_text_batch_results([], context_s3_key)
 
     return {
         "batch_id": document["batch_id"],

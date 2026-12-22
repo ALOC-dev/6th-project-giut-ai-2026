@@ -17,7 +17,7 @@ def _json_default(value: object) -> object:
     raise TypeError(f"JSON으로 직렬화할 수 없는 타입: {type(value).__name__}")
 
 
-def batch_context_key(window_end: datetime) -> str:
+def text_batch_context_key(window_end: datetime) -> str:
     """수집 구간 끝(KST) 기준 키: 같은 구간 재실행 시 같은 키를 덮어씀"""
     window_end_kst = window_end.astimezone(settings.TIMEZONE).strftime("%Y%m%dT%H%M")
     return f"{settings.BATCH_CONTEXT_S3_PREFIX}/{window_end_kst}.json"

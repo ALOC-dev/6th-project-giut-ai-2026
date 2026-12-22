@@ -190,7 +190,7 @@ def test_schedule_event_submits_batch(monkeypatch, event):
         runs.append(run_at)
         return {"batch_id": "batch_1"}
 
-    monkeypatch.setattr(main, "submit_extraction_batch", fake_submit)
+    monkeypatch.setattr(main, "run_scheduled_collection", fake_submit)
     monkeypatch.setattr(main, "flush_logs", lambda: None)
 
     assert main.lambda_handler(event, CONTEXT) == {"batch_id": "batch_1"}

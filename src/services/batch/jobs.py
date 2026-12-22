@@ -1,6 +1,6 @@
 """OpenAI 배치 생성·재제출과 S3 컨텍스트 문서 저장
 
-- 정기 수집(batch_submitter)과 결과 처리(batch_result_processor)가 함께 사용
+- 정기 수집(pipeline.collection)과 결과 처리(pipeline.text_stage, image_stage, dispatcher)가 함께 사용
 - 결과 처리에 필요한 페이지 정보는 custom_id별로 S3 컨텍스트 문서에 저장
 - S3 키는 배치 metadata의 context_s3_key에 기록
 """
@@ -13,7 +13,7 @@ import logging
 from common.types import BatchRequestType
 from llm.batch_webhooks import ensure_batch_webhook
 from llm.openai_client import client
-from services.batch_requests import BATCH_ENDPOINT
+from services.batch.request_lines import BATCH_ENDPOINT
 from storage.batch_context import (
     base64_retry_context_key,
     image_batch_context_key,

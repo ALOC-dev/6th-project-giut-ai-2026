@@ -14,8 +14,9 @@ from llm.prompts import (
     UOS_PROMPTS,
     UOS_TEXT_PROMPT,
 )
-from services import batch_jobs, batch_requests
-from services import batch_submitter as submitter
+from services.batch import jobs as batch_jobs
+from services.batch import request_lines
+from services.pipeline import collection
 from sources import SOURCES, find_source_by_url, get_source
 from sources.base import Source
 from sources.contest_korea import _last_str_nos
@@ -171,7 +172,7 @@ def fake_env(monkeypatch):
         batch_jobs, "client", SimpleNamespace(files=Files(), batches=Batches())
     )
     monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
-    for module in (batch_jobs, submitter):
+    for module in (batch_jobs, collection):
         monkeypatch.setattr(
             module, "save_batch_context", lambda k, d: env.saved.__setitem__(k, d)
         )
@@ -180,18 +181,18 @@ def fake_env(monkeypatch):
 
 def _use_sources(monkeypatch, *sources, saved_states=None):
     registry = {source.name: source for source in sources}
-    monkeypatch.setattr(submitter, "SOURCES", registry)
-    monkeypatch.setattr(batch_requests, "get_source", registry.__getitem__)
-    monkeypatch.setattr(submitter, "load_collector_state", lambda: saved_states or {})
+    monkeypatch.setattr(collection, "SOURCES", registry)
+    monkeypatch.setattr(request_lines, "get_source", registry.__getitem__)
+    monkeypatch.setattr(collection, "load_collector_state", lambda: saved_states or {})
 
 
-def test_submit_extraction_batch_skips_failed_source(monkeypatch, fake_env):
+def test_run_scheduled_collection_skips_failed_source(monkeypatch, fake_env):
     ok = FakeSource("ok", [{"source_url": "https://a"}], state={"cursor": 2})
     stateless = FakeSource("stateless", [{"source_url": "https://b"}], text=None)
     broken = FakeSource("broken", error=RuntimeError("site down"))
     _use_sources(monkeypatch, ok, stateless, broken, saved_states={"ok": {"cursor": 1}})
 
-    result = asyncio.run(submitter.submit_extraction_batch(RUN_AT))
+    result = asyncio.run(collection.run_scheduled_collection(RUN_AT))
 
     assert ok.received_state == {"cursor": 1}
     assert broken.received_state is None

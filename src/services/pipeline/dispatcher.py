@@ -1,0 +1,129 @@
+"""완료 웹훅으로 받은 배치를 종류(text/image)에 맞는 결과 처리 단계로 넘김
+
+완료되지 못하고 종료된 배치(failed, expired, cancelled)는 재제출하거나 포기 처리
+"""
+
+import asyncio
+from datetime import datetime
+import logging
+from typing import Any
+
+from common.types import BatchRequestType
+from config.settings import settings
+from llm.openai_client import client
+from services.batch.jobs import resubmit_batch
+from services.batch.output import iter_output_lines, log_batch_usage
+from services.pipeline.image_stage import process_image_batch_results
+from services.pipeline.text_stage import process_text_batch_results
+from storage.batch_context import load_batch_context, save_batch_context
+
+logger = logging.getLogger(__name__)
+
+# 더 이상 진행되지 않는 실패 상태 (expired는 일부 요청 결과가 있을 수 있음)
+_TERMINAL_FAILURE_STATUSES = ("failed", "expired", "cancelled")
+# 완료되지 못한 배치를 같은 입력 파일로 다시 제출하는 최대 횟수
+MAX_RESUBMITS = 1
+
+_PROCESSORS = {
+    "text": process_text_batch_results,
+    "image": process_image_batch_results,
+}
+
+
+async def process_completed_batch(
+    batch_id: str, request_type: BatchRequestType
+) -> dict | None:
+    """웹훅 라우트(/text, /images)에서 받은 배치 id를 종류에 맞는 결과 처리 함수로 실행
+
+    웹훅은 프로젝트의 모든 배치 이벤트를 모든 엔드포인트로 보내므로,
+    배치 metadata의 request_type이 이 라우트의 종류와 다르면 처리하지 않고 None 반환
+    (request_type이 없는 배치는 이전에 제출된 텍스트 배치로 간주)
+
+    완료되지 않고 종료된 배치(failed, expired, cancelled)는 _handle_unfinished_batch에서 처리
+    """
+    batch = await client.batches.retrieve(batch_id)
+    metadata = batch.metadata or {}
+    batch_type = metadata.get("request_type", "text")
+    if batch_type != request_type:
+        logger.debug("다른 종류의 배치 무시: %s (%s)", batch_id, batch_type)
+        return None
+
+    if batch.status not in ("completed", *_TERMINAL_FAILURE_STATUSES):
+        logger.info(
+            "진행 중인 %s 배치 무시: %s (%s)", request_type, batch_id, batch.status
+        )
+        return None
+
+    context_s3_key = metadata.get("context_s3_key")
+    if not context_s3_key:
+        raise RuntimeError(f"배치 metadata에 context_s3_key가 없음: {batch_id}")
+
+    lines: list[dict[str, Any]] = []
+    for file_id in (batch.output_file_id, batch.error_file_id):
+        if file_id:
+            content = await client.files.content(file_id)
+            lines.extend(iter_output_lines(content.text))
+
+    if batch.status != "completed":
+        return await _handle_unfinished_batch(
+            batch, request_type, context_s3_key, lines
+        )
+    return await _PROCESSORS[request_type](lines, context_s3_key, batch.created_at)
+
+
+async def _handle_unfinished_batch(
+    batch, request_type: BatchRequestType, context_s3_key: str, lines: list[dict]
+) -> dict | None:
+    """완료되지 못하고 종료된 배치(failed, expired, cancelled) 처리
+
+    - MAX_RESUBMITS회까지는 같은 입력 파일로 재제출 (expired의 일부 결과는 버리고 전체 재요청)
+    - 재제출 횟수 초과 시
+        텍스트: 포기 (수집 상태가 갱신되지 않아 상태 기반 사이트는 다음 수집에서 재시도,
+            시립대처럼 시간 구간으로 수집하는 사이트는 해당 구간 유실)
+        이미지: 받은 결과만 반영하고 나머지는 텍스트 단계 값으로 전송
+    - 버려지는 일부 결과도 토큰은 과금되므로 사용량 로그는 기록
+    """
+    logger.error("완료되지 않은 %s 배치: %s (%s)", request_type, batch.id, batch.status)
+    document = await asyncio.to_thread(load_batch_context, context_s3_key)
+    if document.get("processed_at") or document.get("abandoned_at"):
+        logger.info(
+            "이미 처리가 끝난 %s 배치 컨텍스트: %s", request_type, context_s3_key
+        )
+        return {"skipped": "already_processed", "context_s3_key": context_s3_key}
+    if document.get("batch_id") not in (None, batch.id):
+        # 웹훅 중복 수신: 이미 재제출해 문서의 batch_id가 새 배치로 바뀐 경우
+        logger.info("이미 재제출된 %s 배치 이벤트 무시: %s", request_type, batch.id)
+        return {"skipped": "already_resubmitted", "context_s3_key": context_s3_key}
+    contexts = document.get("contexts", {})
+
+    if document.get("resubmit_count", 0) < MAX_RESUBMITS:
+        new_batch_id = await resubmit_batch(
+            request_type, context_s3_key, document, batch.id, batch.status
+        )
+        log_batch_usage(lines, contexts, request_type, batch.id, batch.created_at)
+        return {
+            "resubmitted": new_batch_id,
+            "previous_batch_id": batch.id,
+            "status": batch.status,
+            "context_s3_key": context_s3_key,
+        }
+
+    if request_type == "image":
+        logger.error(
+            "이미지 배치 재제출 횟수 초과, 텍스트 단계 값으로 전송: %s", context_s3_key
+        )
+        return await _PROCESSORS["image"](lines, context_s3_key, batch.created_at)
+
+    logger.error(
+        "텍스트 배치 재제출 횟수 초과, 처리 포기 (페이지 %d건): %s",
+        len(contexts),
+        context_s3_key,
+    )
+    document["abandoned_at"] = datetime.now(settings.TIMEZONE)
+    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    log_batch_usage(lines, contexts, request_type, batch.id, batch.created_at)
+    return {
+        "abandoned": batch.id,
+        "status": batch.status,
+        "context_s3_key": context_s3_key,
+    }
