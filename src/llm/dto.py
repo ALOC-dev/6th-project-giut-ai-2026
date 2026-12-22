@@ -160,20 +160,8 @@ class ExtractedFields:
 
     def _normalize_prize(self, value: str) -> str:
         unit_normalized = re.sub(r"\s*만\s*원", "0000원", value)
-
-        comma_removed = ""
-        for i in range(len(unit_normalized)):
-            if (
-                0 < i < len(unit_normalized)
-                and unit_normalized[i] == ","
-                and "0" <= unit_normalized[i - 1] <= "9"
-                and "0" <= unit_normalized[i + 1] <= "9"
-            ):
-                continue
-            else:
-                comma_removed += unit_normalized[i]
-
-        return comma_removed
+        # 앞뒤가 모두 숫자인 콤마만 제거 (1,000 → 1000)
+        return re.sub(r"(?<=[0-9]),(?=[0-9])", "", unit_normalized)
 
     def _normalize(self, value: str) -> str:
         unnecessary_char_removed = re.sub(r"[^a-zA-Z0-9가-힣]", " ", value)
@@ -234,7 +222,7 @@ class ExtractedFields:
             target_value = getattr(target, field.name)
 
             results[field.name] = self._compare_field(
-                value, target_value, (field.name == "prize")
+                value, target_value, (field.name == "prize_info")
             )
 
         return results
