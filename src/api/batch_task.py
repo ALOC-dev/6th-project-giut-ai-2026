@@ -15,9 +15,10 @@ import os
 import boto3
 from botocore.config import Config
 
+from common.types import BatchRequestType
 from config.settings import settings
-from llm.batch_webhooks import BATCH_WEBHOOK_PATHS, BatchRequestType
-from services.batch_result_processor import process_completed_batch
+from llm.batch_webhooks import BATCH_WEBHOOK_PATHS
+from services.pipeline.dispatcher import process_completed_batch
 
 logger = logging.getLogger(__name__)
 

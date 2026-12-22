@@ -1,0 +1,139 @@
+"""정기 수집 진입점: 등록된 사이트를 파싱해 텍스트 필드 추출 요청을 배치로 제출
+
+- 사이트별 수집/요청 생성은 sources/, 여기서는 공통 흐름만 처리
+- 배치 생성·컨텍스트 저장은 batch.jobs, 요청 줄 생성은 batch.request_lines
+- 이미지 배치는 텍스트 결과 처리 후 pipeline.text_stage에서 제출
+"""
+
+import asyncio
+from datetime import datetime, timedelta
+import logging
+
+from config.settings import settings
+from services.batch.jobs import submit_batch
+from services.batch.request_lines import text_request_line
+from services.pipeline.text_stage import process_text_batch_results
+from sources import SOURCES
+from storage.batch_context import save_batch_context, text_batch_context_key
+from storage.collector_state import load_collector_state
+
+logger = logging.getLogger(__name__)
+
+COLLECT_INTERVAL = timedelta(hours=12)  # EventBridge가 서울 기준 00시, 12시에 호출
+
+
+async def _collect_all(
+    start: datetime, end: datetime, saved_states: dict
+) -> tuple[list[tuple[str, dict]], dict]:
+    """등록된 사이트를 동시에 수집
+
+    한 사이트가 실패해도 나머지 사이트는 계속 처리하며,
+    실패한 사이트의 수집 상태는 갱신하지 않음 (다음 수집에서 같은 위치부터 재시도)
+
+    반환값: ((사이트 이름, 페이지) 목록, 사이트별 갱신된 수집 상태)
+    """
+    names = list(SOURCES)
+    results = await asyncio.gather(
+        *(SOURCES[name].collect(start, end, saved_states.get(name)) for name in names),
+        return_exceptions=True,
+    )
+
+    pages = []
+    new_states = {}
+    for name, result in zip(names, results):
+        if isinstance(result, BaseException):
+            logger.error("%s 수집 실패", name, exc_info=result)
+            continue
+        source_pages, state = result
+        pages.extend((name, page) for page in source_pages)
+        if state is not None:
+            new_states[name] = state
+    return pages, new_states
+
+
+async def run_scheduled_collection(run_at: datetime) -> dict:
+    """등록된 사이트를 파싱해 텍스트 필드 추출 요청을 배치로 제출
+
+    run_at: 이번 수집 예정 시각 (EventBridge Scheduler의 scheduled-time, 시간대 포함)
+    각 사이트는 [run_at - COLLECT_INTERVAL, run_at) 구간 또는 저장된 수집 상태를 기준으로 수집
+    (예: 시립대는 게시 시각 구간, 콘테스트코리아는 목록별 마지막 str_no 이후)
+
+    S3 컨텍스트 문서({prefix}/{end(KST) YYYYMMDDTHHMM}.json) 구성:
+        window_start, window_end: 수집 구간
+        source_states: 사이트별 갱신된 수집 상태 (배치 결과 처리 성공 후 저장할 것)
+        batch_id, input_file_id: 제출한 배치 정보 (요청이 없으면 None)
+        contexts: custom_id별 결과 처리에 필요한 페이지 정보 (source: 사이트 이름)
+            (has_text_request가 False면 배치 결과 없이 이미지 추출 단계로 넘겨야 함)
+            Enum은 value, 날짜는 ISO 문자열로 저장됨
+        결과 처리 단계에서 추가: backend_sent_at, failed(custom_id별 실패 사유), processed_at,
+            resubmit_count, previous_batches(재제출 전 배치), abandoned_at(재제출 후에도 실패),
+            backend_error, unsent_competitions(백엔드가 거부해 수동 재전송이 필요한 목록)
+
+    반환값: batch_id, input_file_id, context_s3_key, source_states,
+        processed(텍스트 요청 없이 바로 결과 처리한 경우 그 결과, 아니면 None)
+    """
+    if run_at.utcoffset() is None:
+        raise ValueError("run_at에 시간대 정보 없음")
+    end = run_at
+    start = end - COLLECT_INTERVAL
+    saved_states = await asyncio.to_thread(load_collector_state)
+
+    pages, new_states = await _collect_all(start, end, saved_states)
+
+    contexts = {}
+    lines = []
+    for index, (name, page) in enumerate(pages):
+        try:
+            custom_id, context, page_text = SOURCES[name].build_request(index, page)
+            line = None
+            if page_text is not None:
+                line = text_request_line(
+                    custom_id, page_text, context["keys"], source_name=name
+                )
+        except Exception:
+            # 한 페이지 실패가 전체 배치를 중단시키지 않도록 로그만 남기고 제외
+            logger.exception("배치 요청 생성 실패: %s", page.get("source_url"))
+            continue
+        if custom_id in contexts:
+            logger.warning("중복 custom_id 제외: %s", custom_id)
+            continue
+        context["source"] = name
+        context["has_text_request"] = line is not None
+        contexts[custom_id] = context
+        if line is not None:
+            lines.append(line)
+
+    context_s3_key = text_batch_context_key(end)
+    document = {
+        "window_start": start,
+        "window_end": end,
+        "source_states": new_states,
+        "batch_id": None,
+        "input_file_id": None,
+        "contexts": contexts,
+    }
+
+    processed = None
+    if lines:
+        await submit_batch("text", lines, context_s3_key, document)
+    else:
+        logger.info("배치로 보낼 텍스트 추출 요청이 없음 (페이지 %d건)", len(contexts))
+        await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    logger.info(
+        "배치 컨텍스트 저장 완료: s3://%s/%s",
+        settings.BATCH_CONTEXT_S3_BUCKET,
+        context_s3_key,
+    )
+
+    if not lines and contexts:
+        # 배치가 없으면 웹훅이 오지 않으므로 파서 값만으로 바로 결과 처리
+        # (현재는 summary를 항상 요청하므로 발생하지 않지만, 처리 누락·수집 상태 정체 방지용)
+        processed = await process_text_batch_results([], context_s3_key)
+
+    return {
+        "batch_id": document["batch_id"],
+        "input_file_id": document["input_file_id"],
+        "context_s3_key": context_s3_key,
+        "source_states": new_states,
+        "processed": processed,
+    }

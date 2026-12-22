@@ -7,8 +7,9 @@ import logging
 from dataclasses import fields
 from pydantic import BaseModel, ConfigDict, create_model, field_validator
 from pydantic.dataclasses import dataclass
-from enum import Enum
 from typing import Optional, get_type_hints
+
+from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
 
 logger = logging.getLogger(__name__)
 
@@ -23,41 +24,6 @@ class SelectedExtractedFields(BaseModel):
             for key, value in self.to_dict().items()
             if value is not None
         )
-
-
-class TargetParticipantsEnum(Enum):
-    UNIV_ONLY = "대학생만 가능"
-    ALL = "대학생 및 일반인"
-    NONE = "대학생 참여 불가능"
-
-
-class ActivityKindEnum(Enum):
-    CONTEST = "공모전"
-    COMPETITION = "경진대회"
-    HACKATHON = "해커톤"
-    SUPPORTERS = "서포터즈"
-    VOLUNTEER = "봉사"
-    STARTUP = "창업"
-    EDUCATION = "교육/프로그램"
-    OVERSEAS_EXPERIENCE = "해외탐방"
-    NETWORKING = "행사/네트워킹"
-    ETC = "기타"
-    INVALID_ACTIVITY = "부적합"
-    # INTERNSHIP = "인턴/직무체험" #확정아님
-
-
-class CategoryEnum(Enum):
-    IDEA = "기획/아이디어"
-    MARKETING = "홍보/마케팅"
-    AI_DATA = "AI/데이터"
-    IT_DEVELOP = "IT/개발"
-    SCIENCE_ENGINEERING = "과학/공학"
-    DESIGN = "디자인"
-    PHOTO_CONTENTS = "사진/영상/콘텐츠"
-    LITERATURE = "문학/글쓰기"
-    RESEARCH = "학술/연구"
-    CULTURE_ARTS = "문화/예체능"
-    ETC = "기타"
 
 
 @dataclass
@@ -160,20 +126,8 @@ class ExtractedFields:
 
     def _normalize_prize(self, value: str) -> str:
         unit_normalized = re.sub(r"\s*만\s*원", "0000원", value)
-
-        comma_removed = ""
-        for i in range(len(unit_normalized)):
-            if (
-                0 < i < len(unit_normalized)
-                and unit_normalized[i] == ","
-                and "0" <= unit_normalized[i - 1] <= "9"
-                and "0" <= unit_normalized[i + 1] <= "9"
-            ):
-                continue
-            else:
-                comma_removed += unit_normalized[i]
-
-        return comma_removed
+        # 앞뒤가 모두 숫자인 콤마만 제거 (1,000 → 1000)
+        return re.sub(r"(?<=[0-9]),(?=[0-9])", "", unit_normalized)
 
     def _normalize(self, value: str) -> str:
         unnecessary_char_removed = re.sub(r"[^a-zA-Z0-9가-힣]", " ", value)
@@ -234,7 +188,7 @@ class ExtractedFields:
             target_value = getattr(target, field.name)
 
             results[field.name] = self._compare_field(
-                value, target_value, (field.name == "prize")
+                value, target_value, (field.name == "prize_info")
             )
 
         return results

@@ -5,12 +5,16 @@ from datetime import datetime
 from email.utils import parsedate_to_datetime
 import logging
 
-from config.constants import UOS_HOSTNAME, UrlType
+from common.types import UrlType
 from config.settings import settings
 from llm.prompts import FIELDS_DESCRIPTION, UOS_PROMPTS
 from parsers.uos_rss_parser import parse_uos_rss
 from sources.base import Source
-from utils.official_url import filter_official_url, plain_text_to_link_blocks
+from utils.official_url import (
+    UOS_HOSTNAME,
+    filter_official_url,
+    plain_text_to_link_blocks,
+)
 
 logger = logging.getLogger(__name__)
 

@@ -16,8 +16,8 @@ import logging
 from api.batch_task import is_batch_task_event, run_batch_task
 from api.webhook import handle_webhook, is_api_gateway_event
 from config.settings import settings
-from services.batch_submitter import submit_extraction_batch
-from utils.log_handler import flush_logs
+from services.pipeline.collection import run_scheduled_collection
+from storage.log_store import flush_logs
 
 # Lambda 런타임이 루트 로거에 핸들러를 달아 두므로 레벨만 지정
 logging.getLogger().setLevel(logging.INFO)
@@ -46,16 +46,16 @@ def _scheduled_time(event: dict) -> datetime:
 
 def lambda_handler(event: dict, context) -> dict:
     try:
+        if _is_schedule_event(event):
+            run_at = _scheduled_time(event)
+            logger.info("정기 수집 시작: %s", run_at.isoformat())
+            return _loop.run_until_complete(run_scheduled_collection(run_at))
+
         if is_api_gateway_event(event):
             return _loop.run_until_complete(handle_webhook(event, context))
 
         if is_batch_task_event(event):
             return _loop.run_until_complete(run_batch_task(event))
-
-        if _is_schedule_event(event):
-            run_at = _scheduled_time(event)
-            logger.info("정기 수집 시작: %s", run_at.isoformat())
-            return _loop.run_until_complete(submit_extraction_batch(run_at))
 
         raise ValueError(f"처리할 수 없는 이벤트: {event}")
     finally:

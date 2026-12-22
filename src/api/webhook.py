@@ -14,10 +14,11 @@ from typing import Any
 
 from openai import InvalidWebhookSignatureError
 
+from common.types import BatchRequestType
 from config.settings import settings
 from api.batch_task import enqueue_batch_task
 from llm import openai_client
-from llm.batch_webhooks import BATCH_WEBHOOK_PATHS, BatchRequestType
+from llm.batch_webhooks import BATCH_WEBHOOK_PATHS
 
 logger = logging.getLogger(__name__)
 

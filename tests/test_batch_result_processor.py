@@ -6,13 +6,20 @@ from types import SimpleNamespace
 import pytest
 import requests
 
+from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
 from config.settings import settings
 from llm import batch_webhooks
-from llm.dto import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
 from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
-from services import batch_result_processor as processor
-from services import batch_submitter as submitter
-from services import image_base64_retry
+from services.batch import jobs as batch_jobs
+from services.batch import output as batch_output
+from services.pipeline import (
+    base64_retry,
+    collection,
+    dispatcher,
+    finalize,
+    image_stage,
+    text_stage,
+)
 from sources.base import Source
 from storage.batch_context import _json_default
 
@@ -119,16 +126,19 @@ class FakeEnv:
             env.posted.append(competitions)
 
         fake_client = SimpleNamespace(files=Files(), batches=Batches())
-        # 결과 처리(processor)와 이미지 배치 제출(submitter) 양쪽에서 사용
-        for module in (processor, submitter):
+        # 배치 조회(dispatcher)와 배치 제출(batch_jobs) 양쪽에서 사용
+        for module in (dispatcher, batch_jobs):
             monkeypatch.setattr(module, "client", fake_client)
+        # 컨텍스트 문서를 읽고 쓰는 모든 모듈
+        for module in (batch_jobs, collection, finalize, text_stage, image_stage, dispatcher):
             monkeypatch.setattr(module, "save_batch_context", self.save)
-        monkeypatch.setattr(processor, "load_batch_context", self.load)
-        monkeypatch.setattr(processor, "post_competition", post)
-        monkeypatch.setattr(processor, "save_collector_state", self.state_saves.append)
-        monkeypatch.setattr(submitter, "ensure_batch_webhook", ensure)
+        for module in (text_stage, image_stage, dispatcher):
+            monkeypatch.setattr(module, "load_batch_context", self.load)
+        monkeypatch.setattr(finalize, "post_competitions", post)
+        monkeypatch.setattr(text_stage, "save_collector_state", self.state_saves.append)
+        monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
         monkeypatch.setattr(
-            processor,
+            batch_output,
             "write_gpt_usage_log",
             lambda usage, **kwargs: self.usage_logs.append({"usage": usage, **kwargs}),
         )
@@ -177,19 +187,19 @@ def env(monkeypatch):
     ],
 )
 def test_parse_response_line_errors(line, message):
-    with pytest.raises(processor.BatchResponseError, match=message):
-        processor._parse_response_line(line, ["summary"])
+    with pytest.raises(batch_output.BatchResponseError, match=message):
+        batch_output.parse_response_line(line, ["summary"])
 
 
 def test_parse_response_line_refusal():
     line = ok_line("a", {"summary": "s"})
     line["response"]["body"]["choices"][0]["message"]["refusal"] = "거부"
-    with pytest.raises(processor.BatchResponseError, match="거부"):
-        processor._parse_response_line(line, ["summary"])
+    with pytest.raises(batch_output.BatchResponseError, match="거부"):
+        batch_output.parse_response_line(line, ["summary"])
 
 
 def test_parse_response_line_converts_types():
-    fields = processor._parse_response_line(ok_line("a", FULL), UOS_KEYS)
+    fields = batch_output.parse_response_line(ok_line("a", FULL), UOS_KEYS)
     assert fields["target_participants"] is TargetParticipantsEnum.UNIV_ONLY
     assert fields["activity_kind"] is ActivityKindEnum.CONTEST
     assert fields["category"] == [CategoryEnum.IT_DEVELOP]
@@ -199,7 +209,7 @@ def test_parse_response_line_converts_types():
 # ---------- 텍스트 배치 결과 병합 ----------
 
 
-def test_merge_batch_results_routes_each_page():
+def test_merge_text_batch_results_routes_each_page():
     contexts = {
         "uos-0": uos_context("바로전송", images=["a.png"]),
         "uos-1": uos_context("이미지대기", images=["b.png"]),
@@ -226,7 +236,7 @@ def test_merge_batch_results_routes_each_page():
         ]
     )
 
-    competitions, image_contexts, image_lines = processor.merge_batch_results(
+    competitions, image_contexts, image_lines = text_stage.merge_text_batch_results(
         contexts, output
     )
 
@@ -267,7 +277,7 @@ def test_image_request_line_uses_image_prompt_and_missing_keys():
             ok_line("contest_korea-1", {"summary": "요약"}),
         ]
     )
-    _, image_contexts, image_lines = processor.merge_batch_results(contexts, output)
+    _, image_contexts, image_lines = text_stage.merge_text_batch_results(contexts, output)
     lines = {line["custom_id"]: line for line in image_lines}
 
     uos_body = lines["uos-1"]["body"]
@@ -305,7 +315,7 @@ def _text_document(contexts: dict) -> dict:
     }
 
 
-def test_process_batch_results_submits_image_batch_and_posts(env):
+def test_process_text_batch_results_submits_image_batch_and_posts(env):
     env.store[TEXT_KEY] = _text_document(
         {
             "uos-0": uos_context("바로전송"),
@@ -316,7 +326,7 @@ def test_process_batch_results_submits_image_batch_and_posts(env):
         [ok_line("uos-0", FULL), ok_line("uos-1", {**FULL, "is_team": None})]
     )
 
-    result = asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+    result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
 
     assert result["sent"] == 1 and result["image_requests"] == 1
     assert result["image_context_s3_key"] == IMAGE_KEY
@@ -335,7 +345,7 @@ def test_process_batch_results_submits_image_batch_and_posts(env):
     assert env.store[TEXT_KEY]["processed_at"]
 
 
-def test_process_batch_results_saves_legacy_last_str_nos(env):
+def test_process_text_batch_results_saves_legacy_last_str_nos(env):
     # 사이트별 구조 이전에 제출된 컨텍스트 문서도 콘테스트코리아 상태로 저장
     document = _text_document({"uos-0": uos_context("바로전송")})
     legacy = document.pop("source_states")["contest_korea"]
@@ -343,18 +353,18 @@ def test_process_batch_results_saves_legacy_last_str_nos(env):
     env.store[TEXT_KEY] = document
 
     asyncio.run(
-        processor.process_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
+        text_stage.process_text_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
     )
 
     assert env.state_saves == [{"contest_korea": legacy}]
 
 
-def test_process_batch_results_is_idempotent(env):
+def test_process_text_batch_results_is_idempotent(env):
     env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
     output = jsonl([ok_line("uos-0", FULL)])
 
-    asyncio.run(processor.process_batch_results(output, TEXT_KEY))
-    result = asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+    asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
+    result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
 
     assert result["skipped"] == "already_processed"
     assert len(env.posted) == 1
@@ -373,12 +383,12 @@ def test_retry_after_post_failure_does_not_resubmit_image_batch(env):
 
     env.post_error = RuntimeError("backend down")
     with pytest.raises(RuntimeError):
-        asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+        asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
     assert env.state_saves == []
     assert "processed_at" not in env.store[TEXT_KEY]
 
     env.post_error = None
-    result = asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+    result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
 
     assert len(env.created_batches) == 1
     assert result["image_batch_id"] == "batch-image-1"
@@ -403,7 +413,7 @@ def _prepare_image_document(env) -> None:
             ok_line("uos-3", empty(UOS_KEYS, summary="요약3")),
         ]
     )
-    asyncio.run(processor.process_batch_results(text_output, TEXT_KEY))
+    asyncio.run(text_stage.process_text_batch_results(text_output, TEXT_KEY))
 
 
 def test_process_image_batch_results(env):
@@ -425,7 +435,7 @@ def test_process_image_batch_results(env):
         ]
     )
 
-    result = asyncio.run(processor.process_image_batch_results(output, IMAGE_KEY))
+    result = asyncio.run(image_stage.process_image_batch_results(output, IMAGE_KEY))
 
     assert result == {
         "total": 3,
@@ -452,7 +462,7 @@ def test_process_image_batch_results(env):
     assert fallback["application_end_at"] is None
     assert fallback["category"] == [CategoryEnum.ETC]
 
-    again = asyncio.run(processor.process_image_batch_results(output, IMAGE_KEY))
+    again = asyncio.run(image_stage.process_image_batch_results(output, IMAGE_KEY))
     assert again["skipped"] == "already_processed"
 
 
@@ -470,8 +480,8 @@ def test_process_completed_batch_routing(env, monkeypatch):
         calls.append(("image", key, len(lines)))
         return {"ok": "image"}
 
-    monkeypatch.setitem(processor._PROCESSORS, "text", fake_text)
-    monkeypatch.setitem(processor._PROCESSORS, "image", fake_image)
+    monkeypatch.setitem(dispatcher._PROCESSORS, "text", fake_text)
+    monkeypatch.setitem(dispatcher._PROCESSORS, "image", fake_image)
 
     output = jsonl([ok_line("uos-0", FULL)])
     env.add_batch(
@@ -484,7 +494,7 @@ def test_process_completed_batch_routing(env, monkeypatch):
     env.add_batch("b-nokey", {"request_type": "text"}, output)
 
     run = lambda batch_id, kind: asyncio.run(
-        processor.process_completed_batch(batch_id, kind)
+        dispatcher.process_completed_batch(batch_id, kind)
     )
     assert run("b-text", "image") is None
     assert run("b-image", "text") is None
@@ -510,7 +520,7 @@ def test_failed_pages_are_recorded(env):
     )
     output = jsonl([ok_line("uos-0", FULL)])
 
-    result = asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+    result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
 
     assert result["sent"] == 1 and result["failed"] == 1
     assert list(env.store[TEXT_KEY]["failed"]) == ["uos-1"]
@@ -524,15 +534,15 @@ def test_retry_after_state_save_failure_does_not_repost(env, monkeypatch):
     def failing_save(states):
         raise RuntimeError("s3 down")
 
-    monkeypatch.setattr(processor, "save_collector_state", failing_save)
+    monkeypatch.setattr(text_stage, "save_collector_state", failing_save)
     with pytest.raises(RuntimeError):
-        asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+        asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
     assert len(env.posted) == 1
     assert env.store[TEXT_KEY]["backend_sent_at"]
     assert env.usage_logs == []  # 처리 완료 전에는 사용량을 기록하지 않음
 
-    monkeypatch.setattr(processor, "save_collector_state", env.state_saves.append)
-    asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+    monkeypatch.setattr(text_stage, "save_collector_state", env.state_saves.append)
+    asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
 
     assert len(env.posted) == 1  # 재처리 시 다시 전송하지 않음
     assert env.state_saves == [env.store[TEXT_KEY]["source_states"]]
@@ -545,7 +555,7 @@ def test_unfinished_text_batch_is_resubmitted_once(env):
     # expired: 일부 결과가 있어도 버리고 전체 재요청
     env.add_batch("batch-text", meta, jsonl([ok_line("uos-0", FULL)]), "expired")
     run = lambda batch_id: asyncio.run(
-        processor.process_completed_batch(batch_id, "text")
+        dispatcher.process_completed_batch(batch_id, "text")
     )
 
     result = run("batch-text")
@@ -585,7 +595,7 @@ def test_unfinished_image_batch_resubmits_then_falls_back(env, status):
     batches_before = len(env.created_batches)
     env.add_batch(first_batch_id, meta, "", status)
 
-    result = asyncio.run(processor.process_completed_batch(first_batch_id, "image"))
+    result = asyncio.run(dispatcher.process_completed_batch(first_batch_id, "image"))
 
     new_batch_id = result["resubmitted"]
     assert len(env.created_batches) == batches_before + 1
@@ -594,7 +604,7 @@ def test_unfinished_image_batch_resubmits_then_falls_back(env, status):
 
     # 재제출한 배치도 실패하면 텍스트 단계 값만으로 전송
     env.add_batch(new_batch_id, meta, "", status)
-    result = asyncio.run(processor.process_completed_batch(new_batch_id, "image"))
+    result = asyncio.run(dispatcher.process_completed_batch(new_batch_id, "image"))
 
     assert result["total"] == 3 and result["sent"] == 3
     assert env.store[IMAGE_KEY]["processed_at"]
@@ -608,7 +618,7 @@ def test_in_progress_batch_is_skipped(env):
         "",
         "finalizing",
     )
-    assert asyncio.run(processor.process_completed_batch("b-run", "image")) is None
+    assert asyncio.run(dispatcher.process_completed_batch("b-run", "image")) is None
     assert env.posted == []
 
 
@@ -625,7 +635,7 @@ def test_permanent_backend_rejection_stops_webhook_retry(env):
 
     # 예외를 전파하지 않음 → 웹훅 200 → OpenAI 재전송 중단
     result = asyncio.run(
-        processor.process_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
+        text_stage.process_text_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
     )
 
     assert result["sent"] == 0 and result["backend_error"] == 422
@@ -644,7 +654,7 @@ def test_retryable_backend_errors_propagate(env, status_code):
 
     with pytest.raises(requests.HTTPError):
         asyncio.run(
-            processor.process_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
+            text_stage.process_text_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
         )
     assert "processed_at" not in env.store[TEXT_KEY]
     assert env.state_saves == []
@@ -665,11 +675,11 @@ def test_submit_without_text_requests_processes_immediately(env, monkeypatch):
             context["keys"] = []
             return "uos-0", context, None
 
-    monkeypatch.setattr(submitter, "SOURCES", {"uos": PrefilledSource()})
-    monkeypatch.setattr(submitter, "load_collector_state", lambda: {})
+    monkeypatch.setattr(collection, "SOURCES", {"uos": PrefilledSource()})
+    monkeypatch.setattr(collection, "load_collector_state", lambda: {})
     run_at = datetime(2026, 11, 29, 12, tzinfo=settings.TIMEZONE)
 
-    result = asyncio.run(submitter.submit_extraction_batch(run_at))
+    result = asyncio.run(collection.run_scheduled_collection(run_at))
 
     assert result["batch_id"] is None and env.created_batches == []
     assert result["processed"]["sent"] == 1
@@ -743,7 +753,7 @@ def fetch_error_line(custom_id: str) -> dict:
     ],
 )
 def test_is_image_fetch_error(line, expected):
-    assert image_base64_retry.is_image_fetch_error(line) is expected
+    assert batch_output.is_image_fetch_error(line) is expected
 
 
 @pytest.fixture
@@ -756,7 +766,7 @@ def base64_images(monkeypatch):
             raise OSError("cannot identify image")
         return f"data:image/png;base64,{url}"
 
-    monkeypatch.setattr(image_base64_retry, "to_base64_data_url", fake_convert)
+    monkeypatch.setattr(base64_retry, "to_base64_data_url", fake_convert)
     return failing
 
 
@@ -776,7 +786,7 @@ def test_image_fetch_failure_is_retried_with_base64(env, base64_images):
     batches_before = len(env.created_batches)
 
     result = asyncio.run(
-        processor.process_image_batch_results(_image_output(env), IMAGE_KEY)
+        image_stage.process_image_batch_results(_image_output(env), IMAGE_KEY)
     )
 
     # uos-2는 재시도 배치로 넘어가 이번 전송에서 제외, uos-3은 마감 지나 필터링
@@ -803,7 +813,7 @@ def test_image_fetch_failure_is_retried_with_base64(env, base64_images):
 
     # base64 재시도에서도 실패하면 더 재시도하지 않고 텍스트 단계 값으로 전송
     result = asyncio.run(
-        processor.process_image_batch_results(
+        image_stage.process_image_batch_results(
             jsonl([fetch_error_line("uos-2")]), B64_KEY
         )
     )
@@ -818,7 +828,7 @@ def test_unconvertible_images_fall_back_to_text_fields(env, base64_images):
     batches_before = len(env.created_batches)
 
     result = asyncio.run(
-        processor.process_image_batch_results(_image_output(env), IMAGE_KEY)
+        image_stage.process_image_batch_results(_image_output(env), IMAGE_KEY)
     )
 
     assert result["base64_retry_requests"] == 0
@@ -827,12 +837,12 @@ def test_unconvertible_images_fall_back_to_text_fields(env, base64_images):
 
 
 def test_oversized_base64_request_falls_back(env, base64_images, monkeypatch):
-    monkeypatch.setattr(image_base64_retry, "MAX_REQUEST_BYTES", 10)
+    monkeypatch.setattr(base64_retry, "MAX_REQUEST_BYTES", 10)
     _prepare_image_document(env)
     batches_before = len(env.created_batches)
 
     result = asyncio.run(
-        processor.process_image_batch_results(_image_output(env), IMAGE_KEY)
+        image_stage.process_image_batch_results(_image_output(env), IMAGE_KEY)
     )
 
     assert result["base64_retry_requests"] == 0 and result["sent"] == 2
@@ -846,11 +856,11 @@ def test_base64_retry_not_resubmitted_on_reprocess(env, base64_images):
 
     env.post_error = RuntimeError("backend down")
     with pytest.raises(RuntimeError):
-        asyncio.run(processor.process_image_batch_results(output, IMAGE_KEY))
+        asyncio.run(image_stage.process_image_batch_results(output, IMAGE_KEY))
     assert len(env.created_batches) == batches_before + 1
 
     env.post_error = None
-    result = asyncio.run(processor.process_image_batch_results(output, IMAGE_KEY))
+    result = asyncio.run(image_stage.process_image_batch_results(output, IMAGE_KEY))
 
     assert len(env.created_batches) == batches_before + 1  # 다시 제출하지 않음
     assert result["base64_retry_requests"] == 1
@@ -887,10 +897,10 @@ def test_log_batch_usage():
         "error": {"code": "batch_expired", "message": "..."},
     }
 
-    original = processor.write_gpt_usage_log
-    processor.write_gpt_usage_log = lambda usage, **kw: records.append((usage, kw))
+    original = batch_output.write_gpt_usage_log
+    batch_output.write_gpt_usage_log = lambda usage, **kw: records.append((usage, kw))
     try:
-        processor.log_batch_usage(
+        batch_output.log_batch_usage(
             [success, failed, expired],
             {"uos-0": uos_context("a"), "uos-1": uos_context("b")},
             "text",
@@ -898,7 +908,7 @@ def test_log_batch_usage():
             1764370800,
         )
     finally:
-        processor.write_gpt_usage_log = original
+        batch_output.write_gpt_usage_log = original
 
     (ok_usage, ok_kw), (_, failed_kw), (none_usage, expired_kw) = records
     assert ok_usage.prompt_tokens_details.cached_tokens == 800
@@ -918,12 +928,12 @@ def test_usage_logged_once_after_processing(env):
 
     env.post_error = RuntimeError("backend down")
     with pytest.raises(RuntimeError):
-        asyncio.run(processor.process_batch_results(output, TEXT_KEY))
+        asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
     assert env.usage_logs == []  # 실패 시 기록하지 않음 (재처리 때 중복 방지)
 
     env.post_error = None
-    asyncio.run(processor.process_batch_results(output, TEXT_KEY, 1764370800))
-    asyncio.run(processor.process_batch_results(output, TEXT_KEY, 1764370800))
+    asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY, 1764370800))
+    asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY, 1764370800))
 
     assert [log["custom_id"] for log in env.usage_logs] == ["uos-0"]
     assert env.usage_logs[0]["batch_id"] == "batch-text"
