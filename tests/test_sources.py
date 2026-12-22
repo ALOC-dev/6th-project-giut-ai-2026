@@ -14,6 +14,7 @@ from llm.prompts import (
     UOS_PROMPTS,
     UOS_TEXT_PROMPT,
 )
+from services import batch_jobs, batch_requests
 from services import batch_submitter as submitter
 from sources import SOURCES, find_source_by_url, get_source
 from sources.base import Source
@@ -167,19 +168,20 @@ def fake_env(monkeypatch):
         pass
 
     monkeypatch.setattr(
-        submitter, "client", SimpleNamespace(files=Files(), batches=Batches())
+        batch_jobs, "client", SimpleNamespace(files=Files(), batches=Batches())
     )
-    monkeypatch.setattr(submitter, "ensure_batch_webhook", ensure)
-    monkeypatch.setattr(
-        submitter, "save_batch_context", lambda k, d: env.saved.__setitem__(k, d)
-    )
+    monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
+    for module in (batch_jobs, submitter):
+        monkeypatch.setattr(
+            module, "save_batch_context", lambda k, d: env.saved.__setitem__(k, d)
+        )
     return env
 
 
 def _use_sources(monkeypatch, *sources, saved_states=None):
     registry = {source.name: source for source in sources}
     monkeypatch.setattr(submitter, "SOURCES", registry)
-    monkeypatch.setattr(submitter, "get_source", registry.__getitem__)
+    monkeypatch.setattr(batch_requests, "get_source", registry.__getitem__)
     monkeypatch.setattr(submitter, "load_collector_state", lambda: saved_states or {})
 
 

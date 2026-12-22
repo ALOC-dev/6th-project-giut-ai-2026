@@ -1,6 +1,6 @@
 """OpenAI Batch API 텍스트 필드 추출 결과를 후처리/필터링 후 백엔드로 전송
 
-batch_submitter.py에서 저장한 S3 컨텍스트 문서를 불러와 custom_id별 context에 배치 응답 필드를 합친 뒤 필터링한다.
+batch_jobs.py에서 저장한 S3 컨텍스트 문서를 불러와 custom_id별 context에 배치 응답 필드를 합친 뒤 필터링한다.
 - 비어 있는 필드가 없거나 이미지가 없는 페이지: CompetitionBatchRequest 형식으로 바로 전송
 - 비어 있는 필드가 있고 이미지가 있는 페이지: 이미지 필드 추출 배치로 제출
   → 이미지 배치 완료 후 process_image_batch_results에서 합쳐 전송
@@ -30,12 +30,12 @@ from config.settings import settings
 from llm.dto import ExtractedFields
 from llm.openai_client import client
 from llm.prompts import FIELDS_DESCRIPTION
-from services.batch_submitter import (
-    image_request_line,
+from services.batch_jobs import (
     resubmit_batch,
     submit_base64_image_batch,
     submit_image_batch,
 )
+from services.batch_requests import image_request_line
 from services.image_base64_retry import build_base64_requests, is_image_fetch_error
 from storage.batch_context import load_batch_context, save_batch_context
 from storage.collector_state import save_collector_state

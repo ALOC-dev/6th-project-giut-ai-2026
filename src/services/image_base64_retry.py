@@ -9,7 +9,7 @@ import asyncio
 import json
 import logging
 
-from services.batch_submitter import image_request_line
+from services.batch_requests import image_request_line
 from utils.image import to_base64_data_url
 
 logger = logging.getLogger(__name__)

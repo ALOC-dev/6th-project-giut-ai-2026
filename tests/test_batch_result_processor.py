@@ -11,6 +11,7 @@ from config.settings import settings
 from llm import batch_webhooks
 from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
 from services import batch_result_processor as processor
+from services import batch_jobs
 from services import batch_submitter as submitter
 from services import image_base64_retry
 from sources.base import Source
@@ -119,14 +120,16 @@ class FakeEnv:
             env.posted.append(competitions)
 
         fake_client = SimpleNamespace(files=Files(), batches=Batches())
-        # 결과 처리(processor)와 이미지 배치 제출(submitter) 양쪽에서 사용
-        for module in (processor, submitter):
+        # 결과 처리(processor)와 배치 제출(batch_jobs) 양쪽에서 사용
+        for module in (processor, batch_jobs):
             monkeypatch.setattr(module, "client", fake_client)
             monkeypatch.setattr(module, "save_batch_context", self.save)
+        # 텍스트 요청이 없을 때 정기 수집이 컨텍스트를 직접 저장
+        monkeypatch.setattr(submitter, "save_batch_context", self.save)
         monkeypatch.setattr(processor, "load_batch_context", self.load)
         monkeypatch.setattr(processor, "post_competition", post)
         monkeypatch.setattr(processor, "save_collector_state", self.state_saves.append)
-        monkeypatch.setattr(submitter, "ensure_batch_webhook", ensure)
+        monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
         monkeypatch.setattr(
             processor,
             "write_gpt_usage_log",

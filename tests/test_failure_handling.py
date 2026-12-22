@@ -10,7 +10,7 @@ import pytest
 import requests
 
 from services import backend_client
-from services import batch_submitter as submitter
+from services import batch_jobs
 from storage import collector_state
 
 
@@ -139,16 +139,16 @@ def test_submit_batch_deletes_input_file_when_create_fails(monkeypatch):
         pass
 
     monkeypatch.setattr(
-        submitter, "client", SimpleNamespace(files=Files(), batches=Batches())
+        batch_jobs, "client", SimpleNamespace(files=Files(), batches=Batches())
     )
-    monkeypatch.setattr(submitter, "ensure_batch_webhook", ensure)
+    monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
     monkeypatch.setattr(
-        submitter, "save_batch_context", lambda k, d: saved.__setitem__(k, dict(d))
+        batch_jobs, "save_batch_context", lambda k, d: saved.__setitem__(k, dict(d))
     )
 
     document = {"window_start": None, "window_end": None, "contexts": {}}
     with pytest.raises(RuntimeError, match="openai down"):
-        asyncio.run(submitter._submit_batch("text", [{"a": 1}], "key", document))
+        asyncio.run(batch_jobs.submit_batch("text", [{"a": 1}], "key", document))
 
     assert deleted == ["file-1"]
     assert "batch_id" not in document
