@@ -6,9 +6,9 @@ from types import SimpleNamespace
 import pytest
 import requests
 
+from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
 from config.settings import settings
 from llm import batch_webhooks
-from llm.dto import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
 from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
 from services import batch_result_processor as processor
 from services import batch_submitter as submitter

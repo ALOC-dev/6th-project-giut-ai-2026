@@ -10,8 +10,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup, Tag
 
-from config.constants import UrlType
-from llm.dto import TargetParticipantsEnum, ActivityKindEnum, CategoryEnum
+from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum, UrlType
 
 CATEGORY_MAPPINGS = {
     "문학•문예": [CategoryEnum.LITERATURE],

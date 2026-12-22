@@ -1,9 +1,8 @@
 from dataclasses import dataclass
 from datetime import date
-from typing import Literal
 
+from common.types import ActivityKindEnum, BatchRequestType, CategoryEnum
 from config.settings import settings
-from llm.dto import ActivityKindEnum, CategoryEnum
 
 FIELDS_DESCRIPTION = {
     "title": "- title (string): 공모전명(활동명) (실제 활동의 정식 명칭을 횟수, 수식어 등 생략 없이 명사형으로 작성)",
@@ -73,7 +72,7 @@ class PromptSet:
     text_cache_key: str | None
     image_cache_key: str | None
 
-    def get(self, request_type: Literal["text", "image"]) -> tuple[str, str | None]:
+    def get(self, request_type: BatchRequestType) -> tuple[str, str | None]:
         """(프롬프트, 캐시 키) 반환"""
         if request_type == "text":
             return self.text_prompt, self.text_cache_key

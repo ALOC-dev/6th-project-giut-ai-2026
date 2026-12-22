@@ -19,15 +19,15 @@ from pydantic import ValidationError
 import requests
 
 from api.dto import CompetitionBatchRequest
-from services.backend_client import post_competition
-from config.settings import settings
-from llm.batch_webhooks import BatchRequestType
-from llm.dto import (
+from common.types import (
     ActivityKindEnum,
+    BatchRequestType,
     CategoryEnum,
     TargetParticipantsEnum,
-    ExtractedFields,
 )
+from services.backend_client import post_competition
+from config.settings import settings
+from llm.dto import ExtractedFields
 from llm.openai_client import client
 from llm.prompts import FIELDS_DESCRIPTION
 from services.batch_submitter import (

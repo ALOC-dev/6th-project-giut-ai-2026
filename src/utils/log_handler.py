@@ -20,6 +20,7 @@ from openai.types import CompletionUsage
 from pydantic import BaseModel
 import requests
 
+from common.types import BatchRequestType
 from config.settings import settings
 from storage.s3 import s3_client
 
@@ -83,7 +84,7 @@ def write_gpt_usage_log(
     usage: CompletionUsage | None,
     *,
     source_url: str | None,
-    request_type: Literal["text", "image"],
+    request_type: BatchRequestType,
     model: str = settings.OPENAI_MODEL,
     started_at: datetime | None = None,
     ended_at: datetime | None = None,

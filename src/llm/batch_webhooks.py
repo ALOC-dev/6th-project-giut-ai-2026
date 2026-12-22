@@ -5,14 +5,12 @@ payload에는 배치 id만 있으므로 배치 종류(text/image)는 수신 측�
 """
 
 import logging
-from typing import Literal
 
+from common.types import BatchRequestType
 from config.settings import settings
 from llm.openai_client import client
 
 logger = logging.getLogger(__name__)
-
-BatchRequestType = Literal["text", "image"]
 
 BATCH_WEBHOOK_EVENTS = [
     "batch.completed",

@@ -16,8 +16,9 @@ import logging
 # (업그레이드 시 경로·시그니처 변경 여부 확인 필요)
 from openai.lib._parsing._completions import type_to_response_format_param
 
+from common.types import BatchRequestType
 from config.settings import settings
-from llm.batch_webhooks import BatchRequestType, ensure_batch_webhook
+from llm.batch_webhooks import ensure_batch_webhook
 from llm.dto import ExtractedFields
 from llm.openai_client import EXTRACTION_REQUEST_PARAMS, client
 from llm.prompts import FIELDS_DESCRIPTION
