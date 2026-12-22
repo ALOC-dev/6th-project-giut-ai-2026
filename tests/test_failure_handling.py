@@ -117,6 +117,17 @@ def test_backend_gives_up_after_max_attempts(backend):
     assert len(backend.calls) == backend_client.MAX_ATTEMPTS
 
 
+@pytest.mark.parametrize(
+    "status_code, permanent",
+    [(400, True), (422, True), (401, False), (403, False), (408, False),
+     (429, False), (500, False), (503, False)],
+)
+def test_is_permanent_error(status_code, permanent):
+    exc = requests.HTTPError(response=_response(status_code))
+    assert backend_client.is_permanent_error(exc) is permanent
+    assert backend_client.is_permanent_error(requests.HTTPError()) is False
+
+
 # ---------- 배치 생성 실패 시 입력 파일 정리 ----------
 
 

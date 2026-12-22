@@ -11,16 +11,13 @@ from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
 from config.settings import settings
 from llm.dto import ExtractedFields
 from llm.prompts import FIELDS_DESCRIPTION
-from services.backend_client import post_competitions
+from services.backend_client import is_permanent_error, post_competitions
 from storage.batch_context import save_batch_context
 
 logger = logging.getLogger(__name__)
 
 # CompetitionBatchRequest로 보낼 필드 (context의 source, keys 등 내부용 키 제외)
 COMPETITION_FIELDS = (*FIELDS_DESCRIPTION, "images", "urls")
-
-# 다시 보내도 결과가 같은 4xx에서 제외할 코드 (인증 설정 수정이나 시간 경과로 해결될 수 있음)
-_RETRYABLE_CLIENT_ERRORS = {401, 403, 408, 429}
 
 
 class ActivityFilteredError(Exception):
@@ -102,21 +99,13 @@ def report_failures(kind: str, context_s3_key: str, failed: dict[str, str]) -> N
         )
 
 
-def _is_permanent_backend_error(exc: requests.HTTPError) -> bool:
-    status_code = exc.response.status_code if exc.response is not None else None
-    return (
-        status_code is not None
-        and 400 <= status_code < 500
-        and status_code not in _RETRYABLE_CLIENT_ERRORS
-    )
-
-
 async def post_once(context_s3_key: str, document: dict, competitions: list[dict]) -> bool:
     """백엔드 전송 후 문서에 backend_sent_at 기록 (이후 단계 실패로 재처리될 때 중복 전송 방지)
 
     - 요청 내용 문제인 4xx(400, 422 등): 웹훅 재전송으로 반복 실패하지 않도록 예외를 전파하지 않고
       문서에 backend_error와 전송하지 못한 목록(unsent_competitions)을 남겨 수동 재전송
-    - 그 외 실패(5xx, 연결 오류, 401/403/408/429): 예외 전파 → 웹훅 500 → OpenAI 재전송으로 재시도
+    - 그 외 실패(5xx, 연결 오류, 401/403/408/429): 예외 전파 → Lambda 비동기 재시도
+    (상태 코드 분류는 backend_client의 재시도 정책 참고)
     반환값: 백엔드에 전송했는지(이미 전송한 경우 포함)
     """
     if document.get("backend_sent_at"):
@@ -128,7 +117,7 @@ async def post_once(context_s3_key: str, document: dict, competitions: list[dict
                 post_competitions, competitions, settings.X_AI_API_KEY
             )
         except requests.HTTPError as exc:
-            if not _is_permanent_backend_error(exc):
+            if not is_permanent_error(exc):
                 raise
             logger.error(
                 "백엔드가 요청을 거부함 (%s), 재시도 중단하고 컨텍스트에 기록: %s",
