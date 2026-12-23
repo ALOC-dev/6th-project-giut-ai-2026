@@ -203,6 +203,32 @@ def env(monkeypatch):
         ),
         (ok_line("a", {"summary": "s"}, finish_reason="length"), "완료되지 않음"),
         (ok_line("a", {"wrong": 1}), "형식 오류"),
+        ({"custom_id": "a", "response": {"status_code": 200}}, "choices 없음"),
+        (
+            {"custom_id": "a", "response": {"status_code": 200, "body": {"choices": []}}},
+            "choices 없음",
+        ),
+        (
+            {
+                "custom_id": "a",
+                "response": {"status_code": 200, "body": {"choices": [{}]}},
+            },
+            "message 없음",
+        ),
+        (
+            {
+                "custom_id": "a",
+                "response": {
+                    "status_code": 200,
+                    "body": {
+                        "choices": [
+                            {"finish_reason": "stop", "message": {"content": None}}
+                        ]
+                    },
+                },
+            },
+            "content 없음",
+        ),
     ],
 )
 def test_parse_response_line_errors(line, message):
@@ -585,7 +611,7 @@ def test_malformed_output_lines_fail_only_their_pages(env):
     assert result["sent"] == 1 and result["failed"] == 2
     failed = env.store[TEXT_KEY]["failed"]
     assert failed["uos-1"].startswith("BatchResponseError")  # 상태 코드 없음
-    assert failed["uos-2"].startswith("KeyError")  # 페이지 단위 예외 처리로 기록
+    assert failed["uos-2"] == "BatchResponseError: 응답 본문 형식 오류: choices 없음"
     assert env.store[TEXT_KEY]["processed_at"]
 
 
@@ -622,6 +648,36 @@ def test_retry_after_state_save_failure_does_not_repost(env, monkeypatch):
     assert len(env.posted) == 1  # 재처리 시 다시 전송하지 않음
     assert env.state_saves == [env.store[TEXT_KEY]["source_states"]]
     assert [log["custom_id"] for log in env.usage_logs] == ["uos-0"]
+
+
+def test_retry_after_sent_marker_save_failure_reposts(env, monkeypatch):
+    """백엔드 전송 성공 후 backend_sent_at 저장이 실패하면 재시도에서 다시 전송함
+
+    의도된 동작: 백엔드가 source_url 유니크 제약으로 중복을 건너뛰고 나머지만 201로 저장하므로
+    다시 보내도 중복 등록되지 않음 (전송 누락보다 재전송이 안전)
+    """
+    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
+    output = jsonl([ok_line("uos-0", FULL)])
+
+    def failing_save(key, document):
+        if document.get("backend_sent_at"):
+            raise RuntimeError("s3 down")
+        env.save(key, document)
+
+    monkeypatch.setattr(finalize, "save_batch_context", failing_save)
+    with pytest.raises(RuntimeError, match="s3 down"):
+        asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
+    assert len(env.posted) == 1
+    assert "backend_sent_at" not in env.store[TEXT_KEY]
+    assert env.state_saves == []  # 수집 상태는 처리 완료 전까지 갱신하지 않음
+
+    monkeypatch.setattr(finalize, "save_batch_context", env.save)
+    asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
+
+    assert len(env.posted) == 2
+    assert env.posted[0] == env.posted[1]  # 같은 목록 재전송
+    assert env.store[TEXT_KEY]["backend_sent_at"]
+    assert env.store[TEXT_KEY]["processed_at"]
 
 
 def test_unfinished_text_batch_is_resubmitted_once(env):
