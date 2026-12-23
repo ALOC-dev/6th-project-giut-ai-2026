@@ -1167,3 +1167,4 @@ def test_ensure_batch_webhook_existing(monkeypatch, gateway):
 def test_ensure_batch_webhook_swallows_errors(monkeypatch, gateway):
     _use_webhooks(monkeypatch, FakeWebhooks(fail=True))
     assert asyncio.run(batch_webhooks.ensure_batch_webhook("text")) is None
+

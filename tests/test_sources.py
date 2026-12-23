@@ -285,5 +285,6 @@ def test_prompts_have_no_fixed_year():
             assert "올해" not in prompt
     for key in ("application_start_at", "application_end_at"):
         assert request_lines.REFERENCE_DATE_LABEL.split("(")[0] in FIELDS_DESCRIPTION[key]
-    assert "이전" in FIELDS_DESCRIPTION["application_start_at"]
+    # 마감일은 기준일 이후, 시작일은 마감일 이전에서 가장 가까운 날짜
+    assert "마감일 이전" in FIELDS_DESCRIPTION["application_start_at"]
     assert "이후" in FIELDS_DESCRIPTION["application_end_at"]
