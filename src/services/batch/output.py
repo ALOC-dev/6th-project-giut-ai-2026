@@ -28,11 +28,28 @@ class BatchResponseError(Exception):
 
 
 def iter_output_lines(batch_output: str | Iterable[dict]) -> Iterable[dict]:
-    """JSONL 문자열 또는 이미 파싱된 줄 목록을 dict 단위로 반환"""
+    """JSONL 문자열 또는 이미 파싱된 줄 목록을 dict 단위로 반환
+
+    JSON 객체로 읽을 수 없는 줄은 로그만 남기고 건너뜀 (한 줄 때문에 배치 전체가 실패하지 않도록)
+    건너뛴 줄의 페이지는 결과 처리 단계에서 '배치 응답 없음' 실패로 기록됨
+    """
     if isinstance(batch_output, str):
-        for line in batch_output.splitlines():
-            if line.strip():
-                yield json.loads(line)
+        for line_no, line in enumerate(batch_output.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError as exc:
+                logger.error("배치 출력 %d번째 줄 JSON 파싱 실패, 건너뜀: %s", line_no, exc)
+                continue
+            if not isinstance(parsed, dict):
+                logger.error(
+                    "배치 출력 %d번째 줄이 JSON 객체가 아님, 건너뜀: %s",
+                    line_no,
+                    type(parsed).__name__,
+                )
+                continue
+            yield parsed
     else:
         yield from batch_output
 

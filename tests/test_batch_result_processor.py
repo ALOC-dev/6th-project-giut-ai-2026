@@ -533,6 +533,35 @@ def test_process_completed_batch_routing(env, monkeypatch):
 # ---------- 부분 실패·재처리 ----------
 
 
+def test_iter_output_lines_skips_corrupt_lines():
+    output = "\n".join(
+        [
+            json.dumps({"custom_id": "a"}),
+            '{"custom_id": "b", "resp',  # 잘린 줄
+            "",
+            "[1, 2]",  # JSON이지만 객체가 아님
+            json.dumps({"custom_id": "c"}),
+        ]
+    )
+
+    lines = list(batch_output.iter_output_lines(output))
+
+    assert [line["custom_id"] for line in lines] == ["a", "c"]
+
+
+def test_corrupt_output_line_fails_only_that_page(env):
+    env.store[TEXT_KEY] = _text_document(
+        {"uos-0": uos_context("정상"), "uos-1": uos_context("깨진줄")}
+    )
+    output = jsonl([ok_line("uos-0", FULL)]) + "\n" + '{"custom_id": "uos-1", "resp'
+
+    result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
+
+    assert result["sent"] == 1 and result["failed"] == 1
+    assert "배치 응답 없음" in env.store[TEXT_KEY]["failed"]["uos-1"]
+    assert env.store[TEXT_KEY]["processed_at"]
+
+
 def test_failed_pages_are_recorded(env):
     env.store[TEXT_KEY] = _text_document(
         {"uos-0": uos_context("정상"), "uos-1": uos_context("응답없음")}
