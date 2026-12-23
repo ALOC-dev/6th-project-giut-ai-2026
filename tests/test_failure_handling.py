@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+from datetime import datetime
 from types import SimpleNamespace
 
 from botocore.exceptions import ClientError
@@ -147,6 +148,12 @@ def test_is_permanent_error(status_code, permanent):
 # ---------- 배치 생성 실패 시 입력 파일 정리 ----------
 
 
+async def _aiter(items):
+    for item in items:
+        yield item
+
+
+
 def test_submit_batch_deletes_input_file_when_create_fails(monkeypatch):
     deleted = []
     saved = {}
@@ -161,6 +168,9 @@ def test_submit_batch_deletes_input_file_when_create_fails(monkeypatch):
     class Batches:
         async def create(self, **kwargs):
             raise RuntimeError("openai down")
+
+        def list(self, limit=None):
+            return _aiter([])
 
     async def ensure(request_type):
         pass
@@ -185,11 +195,6 @@ def test_submit_batch_deletes_input_file_when_create_fails(monkeypatch):
 
 
 FAILED_CREATED_AT = 1764370800
-
-
-async def _aiter(items):
-    for item in items:
-        yield item
 
 
 @pytest.fixture
@@ -309,3 +314,128 @@ def test_resubmit_batch_ignores_unrelated_batches(resubmit_env):
 
     assert len(resubmit_env.created) == 1
     assert new_id == "batch-new-1"
+
+
+# ---------- 배치 생성 후 저장 실패 시 재시도 ----------
+
+WINDOW_END = "2026-11-29T12:00:00+09:00"
+WINDOW_END_TS = int(datetime.fromisoformat(WINDOW_END).timestamp())
+
+
+@pytest.fixture
+def submit_env(monkeypatch):
+    # store: S3 문서, listed: batches.list 결과(최신순), fail_saves: 실패시킬 저장 순번(1부터)
+    env = SimpleNamespace(
+        store={}, listed=[], created=[], uploaded=[], saves=0, fail_saves=set()
+    )
+
+    class Files:
+        async def create(self, file, purpose):
+            env.uploaded.append(file[1].decode("utf-8"))
+            return SimpleNamespace(id=f"file-{len(env.uploaded)}")
+
+    class Batches:
+        async def create(self, **kwargs):
+            env.created.append(kwargs)
+            batch = SimpleNamespace(
+                id=f"batch-{len(env.created)}",
+                metadata=kwargs["metadata"],
+                created_at=WINDOW_END_TS + 60 * len(env.created),
+            )
+            env.listed.insert(0, batch)
+            return batch
+
+        def list(self, limit=None):
+            return _aiter(list(env.listed))
+
+    async def ensure(request_type):
+        pass
+
+    def save(key, document):
+        env.saves += 1
+        if env.saves in env.fail_saves:
+            raise RuntimeError("s3 down")
+        env.store[key] = json.loads(json.dumps(document, default=str))
+
+    def load(key):
+        return json.loads(json.dumps(env.store[key]))
+
+    monkeypatch.setattr(
+        batch_jobs, "client", SimpleNamespace(files=Files(), batches=Batches())
+    )
+    monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
+    monkeypatch.setattr(batch_jobs, "save_batch_context", save)
+    monkeypatch.setattr(batch_jobs, "load_batch_context", load)
+    return env
+
+
+def _submit(contexts, key="key"):
+    document = {
+        "window_start": "2026-11-29T00:00:00+09:00",
+        "window_end": WINDOW_END,
+        "batch_id": None,
+        "input_file_id": None,
+        "contexts": contexts,
+    }
+    batch_id = asyncio.run(
+        batch_jobs.submit_batch("text", [{"custom_id": c} for c in contexts], key, document)
+    )
+    return batch_id, document
+
+
+def test_submit_batch_retry_after_save_failure_reuses_created_batch(submit_env):
+    # 1번째 저장(배치 생성 전)은 성공, 2번째 저장(batch_id 기록)은 실패
+    submit_env.fail_saves = {2}
+    with pytest.raises(RuntimeError, match="s3 down"):
+        _submit({"uos-0": {"n": "a"}})
+    assert submit_env.store["key"]["batch_id"] is None
+
+    # 재시도: 그 사이 새 글이 수집돼 custom_id 대응이 달라짐
+    batch_id, document = _submit({"uos-0": {"n": "new"}, "uos-1": {"n": "a"}})
+
+    assert len(submit_env.created) == 1
+    assert len(submit_env.uploaded) == 1  # 입력 파일도 다시 올리지 않음
+    assert batch_id == "batch-1"
+    # 배치 입력과 맞는 처음 문서를 유지하고 batch_id만 기록
+    assert submit_env.store["key"]["batch_id"] == "batch-1"
+    assert submit_env.store["key"]["contexts"] == {"uos-0": {"n": "a"}}
+    assert document["contexts"] == {"uos-0": {"n": "a"}}
+
+
+def test_submit_batch_reuse_keeps_document_progress(submit_env):
+    """이미 결과 처리·재제출이 진행된 문서는 덮어쓰지 않음"""
+    _submit({"uos-0": {"n": "a"}})
+    submit_env.store["key"]["batch_id"] = "batch-resubmitted"
+    submit_env.store["key"]["processed_at"] = "2026-11-29T13:00:00+09:00"
+
+    batch_id, document = _submit({"uos-0": {"n": "a"}})
+
+    assert batch_id == "batch-resubmitted"
+    assert submit_env.store["key"]["processed_at"]
+    assert len(submit_env.created) == 1
+
+
+def test_submit_batch_ignores_other_and_resubmitted_batches(submit_env):
+    submit_env.listed = [
+        SimpleNamespace(
+            id="other-key",
+            metadata={"context_s3_key": "other"},
+            created_at=WINDOW_END_TS + 10,
+        ),
+        SimpleNamespace(
+            id="resubmitted",
+            metadata={"context_s3_key": "key", "resubmit_of": "x"},
+            created_at=WINDOW_END_TS + 5,
+        ),
+        # 수집 구간 끝보다 먼저 만들어진 배치는 이번 구간의 배치가 아님
+        SimpleNamespace(
+            id="before-window",
+            metadata={"context_s3_key": "key"},
+            created_at=WINDOW_END_TS - 1,
+        ),
+    ]
+
+    batch_id, _ = _submit({"uos-0": {"n": "a"}})
+
+    assert batch_id == "batch-1"
+    assert len(submit_env.created) == 1

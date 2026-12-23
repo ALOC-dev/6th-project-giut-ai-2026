@@ -83,6 +83,10 @@ def jsonl(lines: list[dict]) -> str:
     return "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
 
 
+# 새로 만든 배치의 생성 시각 (테스트 문서의 수집 구간보다 이후)
+CREATED_AT_BASE = 2_000_000_000
+
+
 class FakeEnv:
     """S3, OpenAI, 백엔드 호출을 메모리로 대체"""
 
@@ -115,7 +119,7 @@ class FakeEnv:
                 return SimpleNamespace(
                     id=batch_id,
                     metadata=kwargs["metadata"],
-                    created_at=1764370800 + len(env.created_batches),
+                    created_at=CREATED_AT_BASE + len(env.created_batches),
                 )
 
             def list(self, limit=None):
@@ -124,7 +128,7 @@ class FakeEnv:
                         yield SimpleNamespace(
                             id=f"batch-image-{i}",
                             metadata=env.created_batches[i - 1]["metadata"],
-                            created_at=1764370800 + i,
+                            created_at=CREATED_AT_BASE + i,
                         )
 
                 return newest_first()
