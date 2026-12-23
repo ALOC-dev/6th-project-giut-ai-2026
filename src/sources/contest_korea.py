@@ -1,7 +1,7 @@
 """콘테스트코리아 (공모전/대회, 대외활동 목록)"""
 
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 import logging
 from urllib.parse import parse_qs, urljoin, urlparse
 
@@ -151,6 +151,16 @@ class ContestKoreaSource(Source):
             page["source_url"] = url
             pages.append(page)
         return pages, new_last_str_nos
+
+    def posted_date(self, page: dict) -> date | None:
+        """str_no 앞 8자리(YYYYMMDD)가 게시일"""
+        str_no = contest_korea_str_no(page["source_url"])
+        if str_no is None:
+            return None
+        try:
+            return datetime.strptime(str(str_no)[:8], "%Y%m%d").date()
+        except ValueError:
+            return None
 
     def build_request(self, index: int, page: dict) -> tuple[str, dict, str | None]:
         """파서가 이미 채운 필드는 prefilled로 보관하고, 비어 있는 필드만 LLM에 요청

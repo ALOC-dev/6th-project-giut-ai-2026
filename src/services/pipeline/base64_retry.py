@@ -60,7 +60,11 @@ async def build_base64_requests(
             continue
 
         line = image_request_line(
-            custom_id, data_urls, context["keys"], source_name=context["source"]
+            custom_id,
+            data_urls,
+            context["keys"],
+            source_name=context["source"],
+            reference_date=context.get("reference_date"),
         )
         size = len(json.dumps(line, ensure_ascii=False).encode("utf-8")) + 1
         if size > MAX_REQUEST_BYTES:

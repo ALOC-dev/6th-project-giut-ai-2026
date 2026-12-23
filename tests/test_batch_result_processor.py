@@ -201,7 +201,7 @@ def env(monkeypatch):
             },
             "상태 코드",
         ),
-        (ok_line("a", {"summary": "s"}, finish_reason="length"), "완료되지 않음"),
+        (ok_line("a", {"summary": "s"}, finish_reason="length"), "응답 미완료"),
         (ok_line("a", {"wrong": 1}), "형식 오류"),
         ({"custom_id": "a", "response": {"status_code": 200}}, "choices 없음"),
         (
@@ -342,6 +342,23 @@ def test_image_request_line_uses_image_prompt_and_missing_keys():
         "detail.png",
     ]
     assert "title" not in image_contexts["contest_korea-1"]["keys"]
+
+
+def test_image_request_line_keeps_reference_date():
+    """텍스트 단계의 기준일을 이미지 컨텍스트와 이미지 요청에도 그대로 전달"""
+    contexts = {
+        "uos-1": {**uos_context("시립대", images=["b.png"]), "reference_date": "2026-12-20"}
+    }
+    output = jsonl([ok_line("uos-1", {**FULL, "summary": None})])
+
+    _, image_contexts, image_lines = text_stage.merge_text_batch_results(contexts, output)
+
+    assert image_contexts["uos-1"]["reference_date"] == "2026-12-20"
+    user_content = image_lines[0]["body"]["messages"][1]["content"]
+    assert user_content == [
+        {"type": "text", "text": "기준일(게시일): 2026-12-20"},
+        {"type": "image_url", "image_url": {"url": "b.png"}},
+    ]
 
 
 # ---------- 텍스트 배치 처리 전체 흐름 ----------

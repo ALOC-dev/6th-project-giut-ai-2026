@@ -11,19 +11,34 @@ from llm.prompts import FIELDS_DESCRIPTION
 from sources import get_source
 
 BATCH_ENDPOINT = "/v1/chat/completions"
+# user 메시지 첫 줄의 기준일 표기 (FIELDS_DESCRIPTION의 날짜 필드 설명과 맞출 것)
+REFERENCE_DATE_LABEL = "기준일(게시일)"
 
 
 def text_request_line(
-    custom_id: str, page_text: str, keys: list[str], source_name: str
+    custom_id: str,
+    page_text: str,
+    keys: list[str],
+    source_name: str,
+    reference_date: str | None = None,
 ) -> dict:
     """텍스트 필드 추출 요청 1건을 Batch API 입력 한 줄 형식으로 생성"""
     return _request_line(
-        custom_id, "text", source_name, [{"type": "text", "text": page_text}], keys
+        custom_id,
+        "text",
+        source_name,
+        [{"type": "text", "text": page_text}],
+        keys,
+        reference_date,
     )
 
 
 def image_request_line(
-    custom_id: str, image_urls: list[str], keys: list[str], source_name: str
+    custom_id: str,
+    image_urls: list[str],
+    keys: list[str],
+    source_name: str,
+    reference_date: str | None = None,
 ) -> dict:
     """이미지 필드 추출 요청 1건을 Batch API 입력 한 줄 형식으로 생성
 
@@ -36,6 +51,7 @@ def image_request_line(
         source_name,
         [{"type": "image_url", "image_url": {"url": url}} for url in image_urls],
         keys,
+        reference_date,
     )
 
 
@@ -45,10 +61,20 @@ def _request_line(
     source_name: str,
     user_content: list[dict],
     keys: list[str],
+    reference_date: str | None = None,
 ) -> dict:
-    """사이트의 프롬프트에 추출할 키 설명을 붙여 Batch API 입력 한 줄 생성"""
+    """사이트의 프롬프트에 추출할 키 설명을 붙여 Batch API 입력 한 줄 생성
+
+    reference_date: 게시일(YYYY-MM-DD). 연도 없는 날짜를 해석하는 기준으로 user 메시지 첫 줄에 넣음
+    (developer 프롬프트는 요청마다 같게 유지해 프롬프트 캐시를 깨지 않도록 함)
+    """
     prompt, prompt_cache_key = get_source(source_name).prompts.get(request_type)
     prompt += "\n".join(FIELDS_DESCRIPTION[key] for key in keys)
+    if reference_date:
+        user_content = [
+            {"type": "text", "text": f"{REFERENCE_DATE_LABEL}: {reference_date}"},
+            *user_content,
+        ]
 
     body = {
         **EXTRACTION_REQUEST_PARAMS,
