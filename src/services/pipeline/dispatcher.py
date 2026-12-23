@@ -98,7 +98,12 @@ async def _handle_unfinished_batch(
 
     if document.get("resubmit_count", 0) < MAX_RESUBMITS:
         new_batch_id = await resubmit_batch(
-            request_type, context_s3_key, document, batch.id, batch.status
+            request_type,
+            context_s3_key,
+            document,
+            batch.id,
+            batch.status,
+            batch.created_at,
         )
         log_batch_usage(lines, contexts, request_type, batch.id, batch.created_at)
         return {

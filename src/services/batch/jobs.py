@@ -42,21 +42,45 @@ async def _create_batch(
     input_file_id: str,
     context_s3_key: str,
     document: dict,
+    resubmit_of: str | None = None,
 ):
     """업로드된 입력 파일로 배치 생성 (웹훅 엔드포인트 등록 확인 포함)"""
     await ensure_batch_webhook(request_type)
+    metadata = {
+        # 웹훅은 모든 배치 이벤트를 받으므로 수신 측에서 이 값으로 종류를 구분
+        "request_type": request_type,
+        "window_start": _iso(document.get("window_start")),
+        "window_end": _iso(document.get("window_end")),
+        "context_s3_key": context_s3_key,
+    }
+    if resubmit_of:
+        # 재제출 배치 표시: 재시도 시 이미 만든 배치를 찾는 데 사용 (_find_resubmitted_batch)
+        metadata["resubmit_of"] = resubmit_of
     return await client.batches.create(
         input_file_id=input_file_id,
         endpoint=BATCH_ENDPOINT,
         completion_window=BATCH_COMPLETION_WINDOW,
-        metadata={
-            # 웹훅은 모든 배치 이벤트를 받으므로 수신 측에서 이 값으로 종류를 구분
-            "request_type": request_type,
-            "window_start": _iso(document.get("window_start")),
-            "window_end": _iso(document.get("window_end")),
-            "context_s3_key": context_s3_key,
-        },
+        metadata=metadata,
     )
+
+
+async def _find_resubmitted_batch(
+    context_s3_key: str, failed_batch_id: str, failed_created_at: int
+):
+    """failed_batch_id를 재제출해 이미 만든 배치 조회 (없으면 None)
+
+    배치 목록은 최신순이므로 실패한 배치보다 먼저 만들어진 배치가 나오면 조회 중단
+    """
+    async for batch in client.batches.list(limit=100):
+        if batch.created_at < failed_created_at:
+            break
+        metadata = batch.metadata or {}
+        if (
+            metadata.get("resubmit_of") == failed_batch_id
+            and metadata.get("context_s3_key") == context_s3_key
+        ):
+            return batch
+    return None
 
 
 async def resubmit_batch(
@@ -65,16 +89,34 @@ async def resubmit_batch(
     document: dict,
     failed_batch_id: str,
     failed_status: str,
+    failed_created_at: int,
 ) -> str:
     """완료되지 못한 배치를 같은 입력 파일로 다시 제출
 
     - 본문 재수집 없이 컨텍스트 문서와 OpenAI 입력 파일(input_file_id)을 그대로 재사용
     - 문서의 batch_id를 새 배치로 바꾸고 resubmit_count, previous_batches 기록
+    - 이전 실행이 배치 생성 후 컨텍스트 저장에 실패하고 재시도된 경우,
+      새로 만들지 않고 그때 만든 배치를 찾아 문서에 기록 (중복 제출 방지)
     반환값: 새 batch_id
     """
-    batch = await _create_batch(
-        request_type, document["input_file_id"], context_s3_key, document
+    batch = await _find_resubmitted_batch(
+        context_s3_key, failed_batch_id, failed_created_at
     )
+    if batch:
+        logger.warning(
+            "%s 배치 %s의 재제출 배치가 이미 있어 재사용: %s",
+            request_type,
+            failed_batch_id,
+            batch.id,
+        )
+    else:
+        batch = await _create_batch(
+            request_type,
+            document["input_file_id"],
+            context_s3_key,
+            document,
+            resubmit_of=failed_batch_id,
+        )
     document.setdefault("previous_batches", []).append(
         {"batch_id": failed_batch_id, "status": failed_status}
     )
@@ -83,6 +125,7 @@ async def resubmit_batch(
     try:
         await asyncio.to_thread(save_batch_context, context_s3_key, document)
     except Exception:
+        # 예외를 전파해 Lambda가 재시도하면 위 조회로 이 배치를 찾아 문서만 다시 저장
         logger.exception(
             "%s 배치 재제출 후 컨텍스트 저장 실패: batch_id=%s, context=%s",
             request_type,

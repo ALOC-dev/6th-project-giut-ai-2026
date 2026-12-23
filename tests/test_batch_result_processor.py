@@ -112,7 +112,22 @@ class FakeEnv:
             async def create(self, **kwargs):
                 env.created_batches.append(kwargs)
                 batch_id = f"batch-image-{len(env.created_batches)}"
-                return SimpleNamespace(id=batch_id)
+                return SimpleNamespace(
+                    id=batch_id,
+                    metadata=kwargs["metadata"],
+                    created_at=1764370800 + len(env.created_batches),
+                )
+
+            def list(self, limit=None):
+                async def newest_first():
+                    for i in range(len(env.created_batches), 0, -1):
+                        yield SimpleNamespace(
+                            id=f"batch-image-{i}",
+                            metadata=env.created_batches[i - 1]["metadata"],
+                            created_at=1764370800 + i,
+                        )
+
+                return newest_first()
 
             async def retrieve(self, batch_id):
                 return env.batches[batch_id]

@@ -184,14 +184,32 @@ def test_submit_batch_deletes_input_file_when_create_fails(monkeypatch):
 # ---------- 완료되지 못한 배치 재제출 ----------
 
 
+FAILED_CREATED_AT = 1764370800
+
+
+async def _aiter(items):
+    for item in items:
+        yield item
+
+
 @pytest.fixture
 def resubmit_env(monkeypatch):
-    env = SimpleNamespace(created=[], saved={}, save_error=None)
+    # listed: batches.list가 돌려줄 배치 (최신순), created: 새로 만든 배치 인자
+    env = SimpleNamespace(created=[], listed=[], saved={}, save_error=None)
 
     class Batches:
         async def create(self, **kwargs):
             env.created.append(kwargs)
-            return SimpleNamespace(id=f"batch-new-{len(env.created)}")
+            batch = SimpleNamespace(
+                id=f"batch-new-{len(env.created)}",
+                metadata=kwargs["metadata"],
+                created_at=FAILED_CREATED_AT + len(env.created),
+            )
+            env.listed.insert(0, batch)
+            return batch
+
+        def list(self, limit=None):
+            return _aiter(list(env.listed))
 
     async def ensure(request_type):
         pass
@@ -207,6 +225,14 @@ def resubmit_env(monkeypatch):
     return env
 
 
+def _resubmit(document, failed_batch_id="batch-old", status="failed", key="key"):
+    return asyncio.run(
+        batch_jobs.resubmit_batch(
+            "text", key, document, failed_batch_id, status, FAILED_CREATED_AT
+        )
+    )
+
+
 def test_resubmit_batch_reuses_input_file_and_records_history(resubmit_env):
     document = {
         "window_start": "2026-11-29T00:00:00+09:00",
@@ -216,34 +242,70 @@ def test_resubmit_batch_reuses_input_file_and_records_history(resubmit_env):
         "contexts": {},
     }
 
-    new_id = asyncio.run(
-        batch_jobs.resubmit_batch("text", "key", document, "batch-old", "expired")
-    )
+    new_id = _resubmit(document, status="expired")
 
     created = resubmit_env.created[0]
     assert created["input_file_id"] == "file-1"
     assert created["metadata"]["request_type"] == "text"
     assert created["metadata"]["context_s3_key"] == "key"
+    assert created["metadata"]["resubmit_of"] == "batch-old"
     saved = resubmit_env.saved["key"]
     assert saved["batch_id"] == new_id
     assert saved["resubmit_count"] == 1
     assert saved["previous_batches"] == [{"batch_id": "batch-old", "status": "expired"}]
 
     # 두 번째 재제출은 횟수와 이력을 누적
-    asyncio.run(
-        batch_jobs.resubmit_batch("text", "key", document, new_id, "failed")
-    )
+    _resubmit(document, failed_batch_id=new_id)
+    assert len(resubmit_env.created) == 2
     assert resubmit_env.saved["key"]["resubmit_count"] == 2
     assert len(resubmit_env.saved["key"]["previous_batches"]) == 2
 
 
-def test_resubmit_batch_save_failure_propagates(resubmit_env):
+def test_resubmit_batch_retry_after_save_failure_reuses_created_batch(resubmit_env):
+    """배치 생성 후 저장이 실패해 Lambda가 재시도해도 배치를 다시 만들지 않음"""
     resubmit_env.save_error = RuntimeError("s3 down")
     document = {"input_file_id": "file-1", "batch_id": "batch-old", "contexts": {}}
 
     with pytest.raises(RuntimeError, match="s3 down"):
-        asyncio.run(
-            batch_jobs.resubmit_batch("image", "key", document, "batch-old", "failed")
-        )
-    # 배치는 이미 만들어졌으므로 예외를 전파해 Lambda 재시도 시 원인을 추적할 수 있게 함
+        _resubmit(dict(document))
     assert len(resubmit_env.created) == 1
+
+    # Lambda 재시도: S3에는 이전 문서가 그대로 남아 있음
+    resubmit_env.save_error = None
+    new_id = _resubmit(dict(document))
+
+    assert len(resubmit_env.created) == 1
+    assert new_id == "batch-new-1"
+    saved = resubmit_env.saved["key"]
+    assert saved["batch_id"] == new_id
+    assert saved["resubmit_count"] == 1
+    assert saved["previous_batches"] == [{"batch_id": "batch-old", "status": "failed"}]
+
+
+def test_resubmit_batch_ignores_unrelated_batches(resubmit_env):
+    resubmit_env.listed = [
+        # 다른 컨텍스트 문서의 재제출 배치
+        SimpleNamespace(
+            id="other-ctx",
+            metadata={"resubmit_of": "batch-old", "context_s3_key": "other"},
+            created_at=FAILED_CREATED_AT + 5,
+        ),
+        # 같은 문서의 일반 배치 (재제출 아님)
+        SimpleNamespace(
+            id="plain",
+            metadata={"context_s3_key": "key"},
+            created_at=FAILED_CREATED_AT + 3,
+        ),
+        # 실패한 배치보다 먼저 만들어진 배치는 조회 범위 밖
+        SimpleNamespace(
+            id="too-old",
+            metadata={"resubmit_of": "batch-old", "context_s3_key": "key"},
+            created_at=FAILED_CREATED_AT - 1,
+        ),
+    ]
+    document = {"input_file_id": "file-1", "batch_id": "batch-old", "contexts": {}}
+
+    new_id = _resubmit(document)
+
+    assert len(resubmit_env.created) == 1
+    assert new_id == "batch-new-1"
