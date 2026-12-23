@@ -439,3 +439,50 @@ def test_submit_batch_ignores_other_and_resubmitted_batches(submit_env):
 
     assert batch_id == "batch-1"
     assert len(submit_env.created) == 1
+
+
+def test_submit_batch_propagates_lookup_failure_before_any_side_effect(
+    submit_env, monkeypatch
+):
+    """기존 배치 조회가 실패하면 업로드·배치 생성 전에 예외 전파 (재시도해도 중복 위험 없음)"""
+
+    def failing_list(limit=None):
+        raise RuntimeError("openai list down")
+
+    monkeypatch.setattr(batch_jobs.client.batches, "list", failing_list)
+
+    with pytest.raises(RuntimeError, match="openai list down"):
+        _submit({"uos-0": {"n": "a"}})
+
+    assert submit_env.uploaded == []
+    assert submit_env.created == []
+    assert submit_env.store == {}
+
+
+@pytest.mark.parametrize(
+    "window_end, expected",
+    [
+        (WINDOW_END, WINDOW_END_TS),  # ISO 문자열 (S3에서 읽은 문서)
+        (datetime.fromisoformat(WINDOW_END), WINDOW_END_TS),  # datetime (수집 직후 문서)
+    ],
+)
+def test_lookup_start_uses_window_end(window_end, expected):
+    assert batch_jobs._lookup_start({"window_end": window_end}) == expected
+
+
+@pytest.mark.parametrize(
+    "window_end",
+    [
+        None,  # 값 없음
+        "not-a-date",  # 파싱 실패
+        "2026-11-29T12:00:00",  # 시간대 없는 문자열
+        datetime(2026, 11, 29, 12),  # 시간대 없는 datetime
+    ],
+)
+def test_lookup_start_falls_back_to_recent_window(window_end, monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(batch_jobs.time, "time", lambda: now)
+
+    start = batch_jobs._lookup_start({"window_end": window_end})
+
+    assert start == now - int(batch_jobs._DEFAULT_LOOKUP_WINDOW.total_seconds())

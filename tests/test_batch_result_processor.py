@@ -562,6 +562,33 @@ def test_corrupt_output_line_fails_only_that_page(env):
     assert env.store[TEXT_KEY]["processed_at"]
 
 
+def test_malformed_output_lines_fail_only_their_pages(env):
+    """JSON 객체지만 배치 출력 구조가 아닌 줄도 해당 페이지만 실패로 기록"""
+    env.store[TEXT_KEY] = _text_document(
+        {
+            "uos-0": uos_context("정상"),
+            "uos-1": uos_context("response없음"),
+            "uos-2": uos_context("choices없음"),
+        }
+    )
+    output = jsonl(
+        [
+            ok_line("uos-0", FULL),
+            {"unexpected": "custom_id 없음"},  # 어느 페이지인지 알 수 없어 무시
+            {"custom_id": "uos-1"},
+            {"custom_id": "uos-2", "response": {"status_code": 200, "body": {}}},
+        ]
+    )
+
+    result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
+
+    assert result["sent"] == 1 and result["failed"] == 2
+    failed = env.store[TEXT_KEY]["failed"]
+    assert failed["uos-1"].startswith("BatchResponseError")  # 상태 코드 없음
+    assert failed["uos-2"].startswith("KeyError")  # 페이지 단위 예외 처리로 기록
+    assert env.store[TEXT_KEY]["processed_at"]
+
+
 def test_failed_pages_are_recorded(env):
     env.store[TEXT_KEY] = _text_document(
         {"uos-0": uos_context("정상"), "uos-1": uos_context("응답없음")}
