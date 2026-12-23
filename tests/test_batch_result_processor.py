@@ -135,7 +135,7 @@ class FakeEnv:
         async def ensure(request_type):
             env.webhooks_ensured.append(request_type)
 
-        def post(competitions, api_key):
+        def post(competitions, x_ai_api_key):
             if env.post_error:
                 raise env.post_error
             env.posted.append(competitions)

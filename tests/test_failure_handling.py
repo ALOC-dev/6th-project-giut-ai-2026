@@ -120,7 +120,7 @@ def test_backend_retry_policy_sets_are_consistent():
         assert backend_client.is_permanent_error(exc) is False
 
 
-def test_backend_requires_api_key(backend):
+def test_backend_requires_x_ai_api_key(backend):
     with pytest.raises(ValueError):
         backend_client.post_competitions([{"title": "a"}], "  ")
     assert backend.calls == []
