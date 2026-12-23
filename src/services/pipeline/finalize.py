@@ -1,7 +1,7 @@
 """텍스트/이미지 단계 공통 마무리: 필드 병합·필터링, 백엔드 전송, 처리 완료 기록"""
 
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 import logging
 
 import requests
@@ -46,6 +46,35 @@ def ensure_valid_activity(fields: dict) -> None:
         raise ActivityFilteredError(error_message)
 
 
+DATE_KEYS = ("application_start_at", "application_end_at")
+
+
+def warn_suspicious_dates(
+    fields: dict, reference_date: str | None, source_url: str | None
+) -> None:
+    """연도를 잘못 추정했을 가능성이 있는 날짜 조합을 경고 로그로 남김 (값은 보정하지 않음)
+
+    - 마감일 < 기준일(게시일): 마감일 연도를 1년 이르게 잡았을 가능성 (마감 지난 활동으로 필터링됨)
+    - 시작일 > 마감일: 시작일 연도를 1년 늦게 잡았을 가능성
+    """
+    start = fields.get("application_start_at")
+    end = fields.get("application_end_at")
+    if end is not None and reference_date and end < date.fromisoformat(reference_date):
+        logger.warning(
+            "마감일(%s)이 기준일(%s)보다 이전, 연도 추정 오류 가능: %s",
+            end,
+            reference_date,
+            source_url,
+        )
+    if start is not None and end is not None and start > end:
+        logger.warning(
+            "시작일(%s)이 마감일(%s)보다 이후, 연도 추정 오류 가능: %s",
+            start,
+            end,
+            source_url,
+        )
+
+
 def deserialize_fields(fields: dict) -> dict:
     """S3에 문자열로 저장된 필드 값(Enum value, ISO 날짜)을 다시 파이썬 객체로 변환"""
     if not fields:
@@ -67,6 +96,9 @@ def build_competition_fields(context: dict) -> dict:
         # 콘테스트코리아 대표 이미지가 없으면 빈 문자열이 들어오므로 제외
         fields["images"] = [url for url in fields["images"] if url]
 
+    warn_suspicious_dates(
+        fields, context.get("reference_date"), context.get("source_url")
+    )
     ensure_valid_activity(fields)
     return fields
 
