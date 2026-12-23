@@ -201,7 +201,7 @@ def env(monkeypatch):
             },
             "상태 코드",
         ),
-        (ok_line("a", {"summary": "s"}, finish_reason="length"), "완료되지 않음"),
+        (ok_line("a", {"summary": "s"}, finish_reason="length"), "응답 미완료"),
         (ok_line("a", {"wrong": 1}), "형식 오류"),
         ({"custom_id": "a", "response": {"status_code": 200}}, "choices 없음"),
         (
@@ -303,6 +303,104 @@ def test_merge_text_batch_results_routes_each_page():
     assert len(image_lines) == 1
 
 
+# ---------- 날짜 사후 검증 (경고 로그만, 값은 보정하지 않음) ----------
+
+
+@pytest.mark.parametrize(
+    "start, end, reference_date, expected",
+    [
+        (date(2026, 12, 1), date(2027, 1, 15), "2026-12-20", []),
+        # 연도 없는 마감일을 올해로 잘못 잡은 경우
+        (None, date(2026, 1, 15), "2026-12-20", ["기준일"]),
+        # 시작일을 마감일 이후 연도로 잘못 잡은 경우
+        (date(2027, 12, 28), date(2027, 1, 15), "2026-12-20", ["시작일"]),
+        (date(2026, 12, 28), date(2026, 1, 15), "2026-12-20", ["기준일", "시작일"]),
+        # 마감일이 기준일 당일이면 정상
+        (None, date(2026, 12, 20), "2026-12-20", []),
+        # 기준일이 없으면 시작일·마감일 순서만 검사
+        (None, date(2026, 1, 15), None, []),
+        (date(2026, 12, 1), date(9999, 12, 31), "2026-12-20", []),
+    ],
+)
+def test_warn_suspicious_dates(caplog, start, end, reference_date, expected):
+    fields = {"application_start_at": start, "application_end_at": end}
+    with caplog.at_level("WARNING", logger=finalize.__name__):
+        finalize.warn_suspicious_dates(fields, reference_date, "https://x/1")
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == len(expected)
+    for message, keyword in zip(messages, expected):
+        assert message.startswith(("마감일", "시작일"))
+        assert keyword in message
+        assert "https://x/1" in message
+
+
+def test_text_stage_warns_suspicious_dates(caplog):
+    contexts = {
+        "uos-0": {**uos_context("마감연도오류"), "reference_date": "2026-12-20"},
+        "uos-1": {**uos_context("시작연도오류"), "reference_date": "2026-12-20"},
+    }
+    output = jsonl(
+        [
+            ok_line(
+                "uos-0",
+                {**FULL, "application_start_at": None, "application_end_at": "2026-01-15"},
+            ),
+            ok_line(
+                "uos-1",
+                {**FULL, "application_start_at": "2099-12-28", "application_end_at": "2099-01-15"},
+            ),
+        ]
+    )
+
+    with caplog.at_level("WARNING", logger=finalize.__name__):
+        competitions, _, _ = text_stage.merge_text_batch_results(contexts, output)
+
+    # 값은 그대로 두고 경고만 남김 (마감일 오류는 기존대로 마감 지난 활동으로 필터링)
+    assert [c["title"] for c in competitions] == ["시작연도오류"]
+    assert competitions[0]["application_start_at"] == date(2099, 12, 28)
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 2
+    assert "마감연도오류" in warnings[0] and "기준일" in warnings[0]
+    assert "시작연도오류" in warnings[1] and "시작일" in warnings[1]
+
+
+@pytest.mark.parametrize(
+    "keys, warned",
+    [
+        # 이미지에서 날짜를 새로 채운 경우만 검사
+        (["application_start_at"], True),
+        # 텍스트 단계에서 이미 검사한 날짜는 다시 경고하지 않음
+        (["prize_info"], False),
+    ],
+)
+def test_image_stage_warns_only_for_image_filled_dates(caplog, keys, warned):
+    contexts = {
+        "uos-1": {
+            "source": "uos",
+            "source_url": "https://www.uos.ac.kr/1",
+            "reference_date": "2026-12-20",
+            "fields": {
+                **FULL,
+                "title": "제목",
+                "application_start_at": "2099-12-28",
+                "application_end_at": "2099-01-15",
+                "images": ["a.png"],
+                "urls": [],
+            },
+            "keys": keys,
+        }
+    }
+    output = jsonl([ok_line("uos-1", empty(keys))])
+
+    with caplog.at_level("WARNING", logger=finalize.__name__):
+        competitions = image_stage.merge_image_batch_results(contexts, output)
+
+    assert len(competitions) == 1
+    warnings = [r for r in caplog.records if "시작일" in r.getMessage()]
+    assert bool(warnings) is warned
+
+
 def test_image_request_line_uses_image_prompt_and_missing_keys():
     contexts = {
         "uos-1": uos_context("시립대", images=["b.png"]),
@@ -342,6 +440,23 @@ def test_image_request_line_uses_image_prompt_and_missing_keys():
         "detail.png",
     ]
     assert "title" not in image_contexts["contest_korea-1"]["keys"]
+
+
+def test_image_request_line_keeps_reference_date():
+    """텍스트 단계의 기준일을 이미지 컨텍스트와 이미지 요청에도 그대로 전달"""
+    contexts = {
+        "uos-1": {**uos_context("시립대", images=["b.png"]), "reference_date": "2026-12-20"}
+    }
+    output = jsonl([ok_line("uos-1", {**FULL, "summary": None})])
+
+    _, image_contexts, image_lines = text_stage.merge_text_batch_results(contexts, output)
+
+    assert image_contexts["uos-1"]["reference_date"] == "2026-12-20"
+    user_content = image_lines[0]["body"]["messages"][1]["content"]
+    assert user_content == [
+        {"type": "text", "text": "기준일(게시일): 2026-12-20"},
+        {"type": "image_url", "image_url": {"url": "b.png"}},
+    ]
 
 
 # ---------- 텍스트 배치 처리 전체 흐름 ----------
@@ -1150,3 +1265,4 @@ def test_ensure_batch_webhook_existing(monkeypatch, gateway):
 def test_ensure_batch_webhook_swallows_errors(monkeypatch, gateway):
     _use_webhooks(monkeypatch, FakeWebhooks(fail=True))
     assert asyncio.run(batch_webhooks.ensure_batch_webhook("text")) is None
+

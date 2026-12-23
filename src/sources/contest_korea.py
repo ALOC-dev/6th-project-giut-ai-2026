@@ -1,13 +1,14 @@
 """콘테스트코리아 (공모전/대회, 대외활동 목록)"""
 
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 import logging
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 import requests
 
+from config.settings import settings
 from llm.prompts import FIELDS_DESCRIPTION
 from parsers.contest_korea_parser import parse_contest_korea
 from sources.base import Source
@@ -102,6 +103,10 @@ async def _contest_korea_detail_urls(list_url: str, last_str_no: int) -> list[st
     return detail_urls
 
 
+def _today() -> date:
+    return datetime.now(settings.TIMEZONE).date()
+
+
 def _last_str_nos(state, window_start: datetime) -> dict[str, int]:
     """저장된 목록별 마지막 str_no (값이 없으면 수집 구간 시작일 0번부터 수집)"""
     default = int(window_start.strftime("%Y%m%d") + "0000")
@@ -151,6 +156,26 @@ class ContestKoreaSource(Source):
             page["source_url"] = url
             pages.append(page)
         return pages, new_last_str_nos
+
+    def posted_date(self, page: dict) -> date | None:
+        """str_no 앞 8자리(YYYYMMDD)가 게시일
+
+        형식이 다르거나(날짜 8자리 + 일련번호가 아님) 오늘(KST) 이후 날짜면 None (수집일을 기준일로 사용)
+        """
+        source_url = page["source_url"]
+        str_no = contest_korea_str_no(source_url)
+        if str_no is None or len(str(str_no)) <= 8:
+            logger.warning("콘테스트코리아 게시일을 str_no에서 읽을 수 없음: %s", source_url)
+            return None
+        try:
+            posted = datetime.strptime(str(str_no)[:8], "%Y%m%d").date()
+        except ValueError:
+            logger.warning("콘테스트코리아 str_no의 날짜가 올바르지 않음: %s", source_url)
+            return None
+        if posted > _today():
+            logger.warning("콘테스트코리아 게시일이 미래 날짜임 (%s): %s", posted, source_url)
+            return None
+        return posted
 
     def build_request(self, index: int, page: dict) -> tuple[str, dict, str | None]:
         """파서가 이미 채운 필드는 prefilled로 보관하고, 비어 있는 필드만 LLM에 요청

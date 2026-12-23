@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 import io
 import json
 from types import SimpleNamespace
@@ -19,6 +19,7 @@ from services.batch import request_lines
 from services.pipeline import collection
 from sources import SOURCES, find_source_by_url, get_source
 from sources.base import Source
+from sources import contest_korea
 from sources.contest_korea import _last_str_nos
 from storage import collector_state
 
@@ -211,14 +212,90 @@ def test_run_scheduled_collection_skips_failed_source(monkeypatch, fake_env):
         "ok-0": {
             "source_url": "https://a",
             "keys": ["summary"],
+            "reference_date": "2026-11-29",  # 게시일을 모르면 수집일
             "source": "ok",
             "has_text_request": True,
         },
         "stateless-1": {
             "source_url": "https://b",
             "keys": ["summary"],
+            "reference_date": "2026-11-29",  # 게시일을 모르면 수집일
             "source": "stateless",
             "has_text_request": False,
         },
     }
     assert [line["custom_id"] for line in fake_env.lines] == ["ok-0"]
+
+
+# ---------- 연도 없는 날짜의 기준일(게시일) ----------
+
+
+@pytest.mark.parametrize(
+    "published_date, expected",
+    [
+        ("Sun, 20 Dec 2026 10:00:00 +0900", "2026-12-20"),
+        # UTC로 전날이어도 KST 날짜 기준
+        ("Sat, 19 Dec 2026 16:00:00 GMT", "2026-12-20"),
+        ("2026-12-20T09:00:00", "2026-12-20"),  # 시간대 없으면 KST
+        ("", None),
+        ("not a date", None),
+    ],
+)
+def test_uos_posted_date(published_date, expected):
+    posted = get_source("uos").posted_date({"published_date": published_date})
+    assert (posted.isoformat() if posted else None) == expected
+
+
+@pytest.mark.parametrize(
+    "str_no, expected",
+    [
+        ("202612200012", "2026-12-20"),
+        ("202612230001", "2026-12-23"),  # 오늘 게시
+        ("202612240001", None),  # 미래 날짜
+        ("202613400012", None),  # 없는 날짜
+        ("20261220", None),  # 일련번호 없음
+        ("12345", None),  # 형식이 다름
+        (None, None),  # str_no 없음
+    ],
+)
+def test_contest_korea_posted_date(str_no, expected, monkeypatch):
+    monkeypatch.setattr(contest_korea, "_today", lambda: date(2026, 12, 23))
+    url = "https://www.contestkorea.com/sub/view.php"
+    if str_no:
+        url += f"?str_no={str_no}"
+
+    posted = get_source("contest_korea").posted_date({"source_url": url})
+
+    assert (posted.isoformat() if posted else None) == expected
+
+
+def test_run_scheduled_collection_sends_reference_date(monkeypatch, fake_env):
+    class PostedSource(FakeSource):
+        def posted_date(self, page):
+            return datetime(2026, 11, 20).date()
+
+    posted = PostedSource("posted", [{"source_url": "https://a"}])
+    _use_sources(monkeypatch, posted)
+
+    result = asyncio.run(collection.run_scheduled_collection(RUN_AT))
+
+    document = fake_env.saved[result["context_s3_key"]]
+    assert document["contexts"]["posted-0"]["reference_date"] == "2026-11-20"
+    (line,) = fake_env.lines
+    developer, user = line["body"]["messages"]
+    # 기준일은 user 메시지 첫 줄에 넣고 developer 프롬프트는 요청마다 같게 유지
+    assert user["content"][0] == {"type": "text", "text": "기준일(게시일): 2026-11-20"}
+    assert user["content"][1] == {"type": "text", "text": "본문"}
+    assert "2026" not in developer["content"][0]["text"]
+
+
+def test_prompts_have_no_fixed_year():
+    for prompt_set in (CONTEST_PROMPTS, UOS_PROMPTS):
+        for request_type in ("text", "image"):
+            prompt, _ = prompt_set.get(request_type)
+            assert "올해" not in prompt
+    for key in ("application_start_at", "application_end_at"):
+        assert request_lines.REFERENCE_DATE_LABEL.split("(")[0] in FIELDS_DESCRIPTION[key]
+    # 마감일은 기준일 이후, 시작일은 마감일 이전에서 가장 가까운 날짜
+    assert "마감일 이전" in FIELDS_DESCRIPTION["application_start_at"]
+    assert "이후" in FIELDS_DESCRIPTION["application_end_at"]

@@ -20,6 +20,7 @@ from services.batch.output import (
 )
 from services.pipeline.base64_retry import build_base64_requests
 from services.pipeline.finalize import (
+    DATE_KEYS,
     ActivityFilteredError,
     deserialize_fields,
     ensure_valid_activity,
@@ -28,6 +29,7 @@ from services.pipeline.finalize import (
     post_once,
     record_failure,
     report_failures,
+    warn_suspicious_dates,
 )
 from storage.batch_context import load_batch_context, save_batch_context
 
@@ -79,6 +81,11 @@ def merge_image_batch_results(
                     exc,
                 )
 
+            # 날짜를 이미지에서 새로 채운 경우만 검사 (텍스트 단계 값은 이미 검사함)
+            if any(key in DATE_KEYS for key in context["keys"]):
+                warn_suspicious_dates(
+                    fields, context.get("reference_date"), source_url
+                )
             ensure_valid_activity(fields)
             competitions.append(finalize_competition(fields))
         except ActivityFilteredError as exc:

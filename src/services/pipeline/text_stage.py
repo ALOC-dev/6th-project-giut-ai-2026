@@ -72,11 +72,13 @@ def merge_text_batch_results(
                         image_urls,
                         missing_keys,
                         source_name=context["source"],
+                        reference_date=context.get("reference_date"),
                     )
                 )
                 image_contexts[custom_id] = {
                     "source": context.get("source"),
                     "source_url": source_url,
+                    "reference_date": context.get("reference_date"),
                     "fields": fields,
                     "keys": missing_keys,
                 }

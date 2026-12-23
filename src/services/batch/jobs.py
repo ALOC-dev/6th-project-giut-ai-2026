@@ -264,6 +264,7 @@ async def submit_image_batch(
         contexts: custom_id별
             fields: 텍스트 단계까지 합쳐진 CompetitionBatchRequest 필드
             keys: 이미지에서 추출을 요청한 비어 있는 필드
+            reference_date: 연도 없는 날짜를 해석하는 기준일 (텍스트 단계와 같은 값)
 
     반환값: (batch_id, 이미지 컨텍스트 키)
     """

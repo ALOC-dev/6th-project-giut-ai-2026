@@ -1,7 +1,7 @@
 """서울시립대 공지 (일반/학사 공지 RSS)"""
 
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 import logging
 
@@ -23,8 +23,8 @@ UOS_RSS_HAKSA = "https://www.uos.ac.kr/rss/hBoard.do"
 UOS_RSS_FEEDS = (UOS_RSS_GENERAL, UOS_RSS_HAKSA)
 
 
-def _published_in_range(page: dict, start: datetime, end: datetime) -> bool:
-    """게시 시각이 [start, end) 범위에 속하는지 확인"""
+def _published_at(page: dict) -> datetime | None:
+    """RSS 게시 시각 (시간대가 없으면 KST로 간주, 읽을 수 없으면 None)"""
     published_date = page.get("published_date", "")
     try:
         try:
@@ -33,11 +33,17 @@ def _published_in_range(page: dict, start: datetime, end: datetime) -> bool:
             published_at = datetime.fromisoformat(published_date)
     except (TypeError, ValueError):
         logger.warning("시립대 RSS 게시일을 읽을 수 없음: %r", published_date)
-        return False
+        return None
 
     if published_at.tzinfo is None:
         published_at = published_at.replace(tzinfo=settings.TIMEZONE)
-    return start <= published_at < end
+    return published_at
+
+
+def _published_in_range(page: dict, start: datetime, end: datetime) -> bool:
+    """게시 시각이 [start, end) 범위에 속하는지 확인"""
+    published_at = _published_at(page)
+    return published_at is not None and start <= published_at < end
 
 
 class UosSource(Source):
@@ -60,6 +66,10 @@ class UosSource(Source):
                 if _published_in_range(page, start, end):
                     pages.setdefault(page["source_url"], page)
         return list(pages.values()), None
+
+    def posted_date(self, page: dict) -> date | None:
+        published_at = _published_at(page)
+        return published_at.astimezone(settings.TIMEZONE).date() if published_at else None
 
     def build_request(self, index: int, page: dict) -> tuple[str, dict, str]:
         custom_id = f"{self.name}-{index}"

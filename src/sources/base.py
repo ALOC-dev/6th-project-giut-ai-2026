@@ -5,7 +5,7 @@ sources/__init__.py의 SOURCES에 등록
 """
 
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -37,6 +37,10 @@ class Source(ABC):
         갱신된 상태는 배치 결과 처리가 성공한 뒤에 저장됨
         시간 구간만으로 수집하는 사이트는 상태로 None 반환
         """
+
+    def posted_date(self, page: dict) -> date | None:
+        """게시일(KST): 연도 없는 날짜를 해석하는 기준일로 사용 (알 수 없으면 None → 수집일 사용)"""
+        return None
 
     @abstractmethod
     def build_request(self, index: int, page: dict) -> tuple[str, dict, str | None]:

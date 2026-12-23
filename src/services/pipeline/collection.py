@@ -64,6 +64,7 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
         batch_id, input_file_id: 제출한 배치 정보 (요청이 없으면 None)
         contexts: custom_id별 결과 처리에 필요한 페이지 정보 (source: 사이트 이름)
             (has_text_request가 False면 배치 결과 없이 이미지 추출 단계로 넘겨야 함)
+            reference_date: 연도 없는 날짜를 해석하는 기준일(게시일, 없으면 수집일 YYYY-MM-DD)
             Enum은 value, 날짜는 ISO 문자열로 저장됨
         결과 처리 단계에서 추가: backend_sent_at, failed(custom_id별 실패 사유), processed_at,
             resubmit_count, previous_batches(재제출 전 배치), abandoned_at(재제출 후에도 실패),
@@ -80,15 +81,26 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
 
     pages, new_states = await _collect_all(start, end, saved_states)
 
+    # 게시일을 알 수 없는 페이지는 수집일을 기준일로 사용
+    collected_date = end.astimezone(settings.TIMEZONE).date()
     contexts = {}
     lines = []
     for index, (name, page) in enumerate(pages):
         try:
-            custom_id, context, page_text = SOURCES[name].build_request(index, page)
+            source = SOURCES[name]
+            custom_id, context, page_text = source.build_request(index, page)
+            # 연도 없는 날짜 해석 기준 (이미지 단계에서도 같은 값 사용)
+            context["reference_date"] = (
+                source.posted_date(page) or collected_date
+            ).isoformat()
             line = None
             if page_text is not None:
                 line = text_request_line(
-                    custom_id, page_text, context["keys"], source_name=name
+                    custom_id,
+                    page_text,
+                    context["keys"],
+                    source_name=name,
+                    reference_date=context["reference_date"],
                 )
         except Exception:
             # 한 페이지 실패가 전체 배치를 중단시키지 않도록 로그만 남기고 제외
