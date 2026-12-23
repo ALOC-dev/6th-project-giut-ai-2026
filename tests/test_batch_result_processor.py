@@ -83,6 +83,10 @@ def jsonl(lines: list[dict]) -> str:
     return "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
 
 
+# 새로 만든 배치의 생성 시각 (테스트 문서의 수집 구간보다 이후)
+CREATED_AT_BASE = 2_000_000_000
+
+
 class FakeEnv:
     """S3, OpenAI, 백엔드 호출을 메모리로 대체"""
 
@@ -112,7 +116,22 @@ class FakeEnv:
             async def create(self, **kwargs):
                 env.created_batches.append(kwargs)
                 batch_id = f"batch-image-{len(env.created_batches)}"
-                return SimpleNamespace(id=batch_id)
+                return SimpleNamespace(
+                    id=batch_id,
+                    metadata=kwargs["metadata"],
+                    created_at=CREATED_AT_BASE + len(env.created_batches),
+                )
+
+            def list(self, limit=None):
+                async def newest_first():
+                    for i in range(len(env.created_batches), 0, -1):
+                        yield SimpleNamespace(
+                            id=f"batch-image-{i}",
+                            metadata=env.created_batches[i - 1]["metadata"],
+                            created_at=CREATED_AT_BASE + i,
+                        )
+
+                return newest_first()
 
             async def retrieve(self, batch_id):
                 return env.batches[batch_id]
@@ -120,7 +139,7 @@ class FakeEnv:
         async def ensure(request_type):
             env.webhooks_ensured.append(request_type)
 
-        def post(competitions, api_key):
+        def post(competitions, x_ai_api_key):
             if env.post_error:
                 raise env.post_error
             env.posted.append(competitions)
@@ -184,6 +203,32 @@ def env(monkeypatch):
         ),
         (ok_line("a", {"summary": "s"}, finish_reason="length"), "완료되지 않음"),
         (ok_line("a", {"wrong": 1}), "형식 오류"),
+        ({"custom_id": "a", "response": {"status_code": 200}}, "choices 없음"),
+        (
+            {"custom_id": "a", "response": {"status_code": 200, "body": {"choices": []}}},
+            "choices 없음",
+        ),
+        (
+            {
+                "custom_id": "a",
+                "response": {"status_code": 200, "body": {"choices": [{}]}},
+            },
+            "message 없음",
+        ),
+        (
+            {
+                "custom_id": "a",
+                "response": {
+                    "status_code": 200,
+                    "body": {
+                        "choices": [
+                            {"finish_reason": "stop", "message": {"content": None}}
+                        ]
+                    },
+                },
+            },
+            "content 없음",
+        ),
     ],
 )
 def test_parse_response_line_errors(line, message):
@@ -514,6 +559,62 @@ def test_process_completed_batch_routing(env, monkeypatch):
 # ---------- 부분 실패·재처리 ----------
 
 
+def test_iter_output_lines_skips_corrupt_lines():
+    output = "\n".join(
+        [
+            json.dumps({"custom_id": "a"}),
+            '{"custom_id": "b", "resp',  # 잘린 줄
+            "",
+            "[1, 2]",  # JSON이지만 객체가 아님
+            json.dumps({"custom_id": "c"}),
+        ]
+    )
+
+    lines = list(batch_output.iter_output_lines(output))
+
+    assert [line["custom_id"] for line in lines] == ["a", "c"]
+
+
+def test_corrupt_output_line_fails_only_that_page(env):
+    env.store[TEXT_KEY] = _text_document(
+        {"uos-0": uos_context("정상"), "uos-1": uos_context("깨진줄")}
+    )
+    output = jsonl([ok_line("uos-0", FULL)]) + "\n" + '{"custom_id": "uos-1", "resp'
+
+    result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
+
+    assert result["sent"] == 1 and result["failed"] == 1
+    assert "배치 응답 없음" in env.store[TEXT_KEY]["failed"]["uos-1"]
+    assert env.store[TEXT_KEY]["processed_at"]
+
+
+def test_malformed_output_lines_fail_only_their_pages(env):
+    """JSON 객체지만 배치 출력 구조가 아닌 줄도 해당 페이지만 실패로 기록"""
+    env.store[TEXT_KEY] = _text_document(
+        {
+            "uos-0": uos_context("정상"),
+            "uos-1": uos_context("response없음"),
+            "uos-2": uos_context("choices없음"),
+        }
+    )
+    output = jsonl(
+        [
+            ok_line("uos-0", FULL),
+            {"unexpected": "custom_id 없음"},  # 어느 페이지인지 알 수 없어 무시
+            {"custom_id": "uos-1"},
+            {"custom_id": "uos-2", "response": {"status_code": 200, "body": {}}},
+        ]
+    )
+
+    result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
+
+    assert result["sent"] == 1 and result["failed"] == 2
+    failed = env.store[TEXT_KEY]["failed"]
+    assert failed["uos-1"].startswith("BatchResponseError")  # 상태 코드 없음
+    assert failed["uos-2"] == "BatchResponseError: 응답 본문 형식 오류: choices 없음"
+    assert env.store[TEXT_KEY]["processed_at"]
+
+
 def test_failed_pages_are_recorded(env):
     env.store[TEXT_KEY] = _text_document(
         {"uos-0": uos_context("정상"), "uos-1": uos_context("응답없음")}
@@ -547,6 +648,36 @@ def test_retry_after_state_save_failure_does_not_repost(env, monkeypatch):
     assert len(env.posted) == 1  # 재처리 시 다시 전송하지 않음
     assert env.state_saves == [env.store[TEXT_KEY]["source_states"]]
     assert [log["custom_id"] for log in env.usage_logs] == ["uos-0"]
+
+
+def test_retry_after_sent_marker_save_failure_reposts(env, monkeypatch):
+    """백엔드 전송 성공 후 backend_sent_at 저장이 실패하면 재시도에서 다시 전송함
+
+    의도된 동작: 백엔드가 source_url 유니크 제약으로 중복을 건너뛰고 나머지만 201로 저장하므로
+    다시 보내도 중복 등록되지 않음 (전송 누락보다 재전송이 안전)
+    """
+    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
+    output = jsonl([ok_line("uos-0", FULL)])
+
+    def failing_save(key, document):
+        if document.get("backend_sent_at"):
+            raise RuntimeError("s3 down")
+        env.save(key, document)
+
+    monkeypatch.setattr(finalize, "save_batch_context", failing_save)
+    with pytest.raises(RuntimeError, match="s3 down"):
+        asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
+    assert len(env.posted) == 1
+    assert "backend_sent_at" not in env.store[TEXT_KEY]
+    assert env.state_saves == []  # 수집 상태는 처리 완료 전까지 갱신하지 않음
+
+    monkeypatch.setattr(finalize, "save_batch_context", env.save)
+    asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
+
+    assert len(env.posted) == 2
+    assert env.posted[0] == env.posted[1]  # 같은 목록 재전송
+    assert env.store[TEXT_KEY]["backend_sent_at"]
+    assert env.store[TEXT_KEY]["processed_at"]
 
 
 def test_unfinished_text_batch_is_resubmitted_once(env):

@@ -3,12 +3,15 @@
 - 정기 수집(pipeline.collection)과 결과 처리(pipeline.text_stage, image_stage, dispatcher)가 함께 사용
 - 결과 처리에 필요한 페이지 정보는 custom_id별로 S3 컨텍스트 문서에 저장
 - S3 키는 배치 metadata의 context_s3_key에 기록
+- 배치 생성 후 컨텍스트 저장이 실패해 재시도되면 같은 배치를 다시 만들지 않도록,
+  생성 전에 같은 context_s3_key로 이미 만든 배치가 있는지 조회 (_find_batch)
 """
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
+import time
 
 from common.types import BatchRequestType
 from llm.batch_webhooks import ensure_batch_webhook
@@ -17,12 +20,15 @@ from services.batch.request_lines import BATCH_ENDPOINT
 from storage.batch_context import (
     base64_retry_context_key,
     image_batch_context_key,
+    load_batch_context,
     save_batch_context,
 )
 
 logger = logging.getLogger(__name__)
 
 BATCH_COMPLETION_WINDOW = "24h"
+# 컨텍스트 문서에 수집 구간이 없을 때 기존 배치를 조회할 범위
+_DEFAULT_LOOKUP_WINDOW = timedelta(hours=24)
 
 
 def _iso(value: datetime | str | None) -> str:
@@ -42,21 +48,84 @@ async def _create_batch(
     input_file_id: str,
     context_s3_key: str,
     document: dict,
+    resubmit_of: str | None = None,
 ):
     """업로드된 입력 파일로 배치 생성 (웹훅 엔드포인트 등록 확인 포함)"""
     await ensure_batch_webhook(request_type)
+    metadata = {
+        # 웹훅은 모든 배치 이벤트를 받으므로 수신 측에서 이 값으로 종류를 구분
+        "request_type": request_type,
+        "window_start": _iso(document.get("window_start")),
+        "window_end": _iso(document.get("window_end")),
+        "context_s3_key": context_s3_key,
+    }
+    if resubmit_of:
+        # 재제출 배치 표시: 같은 문서의 처음 배치와 재제출 배치를 구분 (_find_batch)
+        metadata["resubmit_of"] = resubmit_of
     return await client.batches.create(
         input_file_id=input_file_id,
         endpoint=BATCH_ENDPOINT,
         completion_window=BATCH_COMPLETION_WINDOW,
-        metadata={
-            # 웹훅은 모든 배치 이벤트를 받으므로 수신 측에서 이 값으로 종류를 구분
-            "request_type": request_type,
-            "window_start": _iso(document.get("window_start")),
-            "window_end": _iso(document.get("window_end")),
-            "context_s3_key": context_s3_key,
-        },
+        metadata=metadata,
     )
+
+
+async def _find_batch(
+    context_s3_key: str, created_after: int, resubmit_of: str | None = None
+):
+    """context_s3_key로 이미 만든 배치 조회 (없으면 None)
+
+    resubmit_of: None이면 처음 제출한 배치, 배치 id면 그 배치를 재제출한 배치를 찾음
+    배치 목록은 최신순이므로 created_after(unix 초)보다 먼저 만들어진 배치가 나오면 조회 중단
+    """
+    async for batch in client.batches.list(limit=100):
+        if batch.created_at < created_after:
+            break
+        metadata = batch.metadata or {}
+        if (
+            metadata.get("context_s3_key") == context_s3_key
+            and metadata.get("resubmit_of") == resubmit_of
+        ):
+            return batch
+    return None
+
+
+def _lookup_start(document: dict) -> int:
+    """기존 배치 조회 시작 시각(unix 초): 수집 구간 끝 이후에 만든 배치만 같은 구간의 배치"""
+    window_end = document.get("window_end")
+    if isinstance(window_end, str):
+        try:
+            window_end = datetime.fromisoformat(window_end)
+        except ValueError:
+            window_end = None
+    if isinstance(window_end, datetime) and window_end.utcoffset() is not None:
+        return int(window_end.timestamp())
+    return int(time.time() - _DEFAULT_LOOKUP_WINDOW.total_seconds())
+
+
+async def _adopt_existing_batch(
+    request_type: BatchRequestType, batch, context_s3_key: str, document: dict
+) -> str:
+    """이전 실행에서 만든 배치를 이어서 사용
+
+    배치 입력과 맞는 것은 배치 생성 전에 저장한 S3 문서이므로
+    (재수집한 document는 custom_id 대응이 달라졌을 수 있음) S3 문서에 batch_id만 기록하고
+    호출 측 document도 S3 문서 내용으로 교체
+    반환값: 문서에 기록된 batch_id (재제출됐으면 재제출 배치)
+    """
+    saved = await asyncio.to_thread(load_batch_context, context_s3_key)
+    if saved.get("batch_id") is None:
+        saved["batch_id"] = batch.id
+        await asyncio.to_thread(save_batch_context, context_s3_key, saved)
+    logger.warning(
+        "%s 배치가 이미 있어 다시 제출하지 않음: %s (context=%s)",
+        request_type,
+        saved["batch_id"],
+        context_s3_key,
+    )
+    document.clear()
+    document.update(saved)
+    return saved["batch_id"]
 
 
 async def resubmit_batch(
@@ -65,16 +134,34 @@ async def resubmit_batch(
     document: dict,
     failed_batch_id: str,
     failed_status: str,
+    failed_created_at: int,
 ) -> str:
     """완료되지 못한 배치를 같은 입력 파일로 다시 제출
 
     - 본문 재수집 없이 컨텍스트 문서와 OpenAI 입력 파일(input_file_id)을 그대로 재사용
     - 문서의 batch_id를 새 배치로 바꾸고 resubmit_count, previous_batches 기록
+    - 이전 실행이 배치 생성 후 컨텍스트 저장에 실패하고 재시도된 경우,
+      새로 만들지 않고 그때 만든 배치를 찾아 문서에 기록 (중복 제출 방지)
     반환값: 새 batch_id
     """
-    batch = await _create_batch(
-        request_type, document["input_file_id"], context_s3_key, document
+    batch = await _find_batch(
+        context_s3_key, failed_created_at, resubmit_of=failed_batch_id
     )
+    if batch:
+        logger.warning(
+            "%s 배치 %s의 재제출 배치가 이미 있어 재사용: %s",
+            request_type,
+            failed_batch_id,
+            batch.id,
+        )
+    else:
+        batch = await _create_batch(
+            request_type,
+            document["input_file_id"],
+            context_s3_key,
+            document,
+            resubmit_of=failed_batch_id,
+        )
     document.setdefault("previous_batches", []).append(
         {"batch_id": failed_batch_id, "status": failed_status}
     )
@@ -83,6 +170,7 @@ async def resubmit_batch(
     try:
         await asyncio.to_thread(save_batch_context, context_s3_key, document)
     except Exception:
+        # 예외를 전파해 Lambda가 재시도하면 위 조회로 이 배치를 찾아 문서만 다시 저장
         logger.exception(
             "%s 배치 재제출 후 컨텍스트 저장 실패: batch_id=%s, context=%s",
             request_type,
@@ -109,8 +197,16 @@ async def submit_batch(
     """요청 줄을 업로드해 배치를 생성하고, 배치 정보를 기록한 컨텍스트 문서를 S3에 저장
 
     document: window_start, window_end, contexts를 포함한 컨텍스트 문서 (input_file_id, batch_id 기록됨)
+    이 문서로 이미 만든 배치가 있으면(이전 실행이 생성 후 저장에 실패하고 재시도된 경우)
+    새로 제출하지 않고 그 배치를 사용 (_adopt_existing_batch)
     반환값: batch_id
     """
+    existing = await _find_batch(context_s3_key, _lookup_start(document))
+    if existing:
+        return await _adopt_existing_batch(
+            request_type, existing, context_s3_key, document
+        )
+
     jsonl = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
     input_file = await client.files.create(
         file=(f"{request_type}_extraction_batch.jsonl", jsonl.encode("utf-8")),
@@ -135,8 +231,7 @@ async def submit_batch(
     try:
         await asyncio.to_thread(save_batch_context, context_s3_key, document)
     except Exception:
-        # 배치는 이미 생성됨: 결과 처리는 metadata의 context_s3_key로 진행되지만
-        # 이 실행을 재시도하면 같은 요청이 다시 제출되므로 추적용으로 batch_id를 남김
+        # 배치는 이미 생성됨: 예외를 전파해 재시도되면 _find_batch로 이 배치를 찾아 문서만 다시 저장
         logger.exception(
             "%s 배치 생성 후 컨텍스트 저장 실패: batch_id=%s, context=%s",
             request_type,

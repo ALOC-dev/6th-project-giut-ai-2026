@@ -165,6 +165,13 @@ def fake_env(monkeypatch):
             env.batches.append(kwargs)
             return SimpleNamespace(id="batch-1")
 
+        def list(self, limit=None):
+            async def empty():
+                return
+                yield
+
+            return empty()
+
     async def ensure(request_type):
         pass
 

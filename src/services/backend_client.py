@@ -18,12 +18,14 @@ _competition_list_adapter = TypeAdapter(list[CompetitionBatchRequest])
 # ---- 백엔드 응답 상태 코드별 재시도 정책 ----
 # 1) 이 호출 안에서 바로 재시도: 일시적 오류
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-# 2) 바로 재시도하진 않지만 영구 실패로 보지 않는 4xx: 인증 설정 수정이나 시간 경과로 해결될 수 있음
+# 2) 바로 재시도하지는 않지만 영구 실패로 보지 않는 4xx: 인증 설정 수정이나 시간 경과로 해결될 수 있음
 #    → 예외를 전파해 웹훅 재전송(Lambda 재시도)으로 다시 시도
 RECOVERABLE_CLIENT_ERROR_CODES = {401, 403, 408, 429}
-# 3) 그 외 4xx(400, 422 등): 요청 내용 문제라 다시 보내도 같으므로 영구 실패 (is_permanent_error)
+# 3) 그 외 4xx(400, 422 등): 요청 내용 문제라 다시 보내도 같은 오류가 발생하므로 영구 실패 (is_permanent_error)
 
 # 결과 처리는 웹훅과 분리된 비동기 호출에서 실행되므로 Lambda 제한시간 안에서 최대 3회 시도
+# (최악의 경우 REQUEST_TIMEOUT_SECONDS × MAX_ATTEMPTS + RETRY_BACKOFF_SECONDS만큼 소요)
+REQUEST_TIMEOUT_SECONDS = 30.0
 MAX_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 1.0
 
@@ -40,9 +42,9 @@ def is_permanent_error(exc: requests.HTTPError) -> bool:
 
 def post_competitions(
     competitions: list[Mapping[str, Any]],
-    api_key: str,
+    x_ai_api_key: str,
     *,
-    timeout: float = 30.0,
+    timeout: float = REQUEST_TIMEOUT_SECONDS,
     max_attempts: int = MAX_ATTEMPTS,
 ) -> requests.Response:
     """추출된 필드를 list[CompetitionBatchRequest] 형식으로 검증 후 전송
@@ -50,7 +52,7 @@ def post_competitions(
     - 연결 오류·타임아웃, 429, 5xx는 재시도 (시도마다 요청 로그 기록)
     - 그 외 4xx는 재시도 없이 실패
     """
-    if not api_key or not api_key.strip():
+    if not x_ai_api_key or not x_ai_api_key.strip():
         raise ValueError("X-AI-API-Key must be provided")
 
     validated = _competition_list_adapter.validate_python(competitions)
@@ -58,7 +60,7 @@ def post_competitions(
 
     for attempt in range(1, max_attempts + 1):
         try:
-            response = _send(payload, api_key.strip(), timeout)
+            response = _send(payload, x_ai_api_key.strip(), timeout)
         except requests.RequestException as exc:
             if attempt == max_attempts:
                 raise
@@ -84,7 +86,7 @@ def post_competitions(
     raise AssertionError("unreachable")
 
 
-def _send(payload: list[dict], api_key: str, timeout: float) -> requests.Response:
+def _send(payload: list[dict], x_ai_api_key: str, timeout: float) -> requests.Response:
     """요청 1회 전송 및 요청 로그 기록"""
     sent_at = datetime.now(settings.TIMEZONE)
     response = None
@@ -93,7 +95,7 @@ def _send(payload: list[dict], api_key: str, timeout: float) -> requests.Respons
         response = requests.post(
             COMPETITIONS_API_URL,
             json=payload,
-            headers={"X-AI-API-Key": api_key},
+            headers={"X-AI-API-Key": x_ai_api_key},
             timeout=timeout,
         )
         return response

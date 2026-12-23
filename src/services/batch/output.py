@@ -28,11 +28,30 @@ class BatchResponseError(Exception):
 
 
 def iter_output_lines(batch_output: str | Iterable[dict]) -> Iterable[dict]:
-    """JSONL 문자열 또는 이미 파싱된 줄 목록을 dict 단위로 반환"""
+    """JSONL 문자열 또는 이미 파싱된 줄 목록을 dict 단위로 반환
+
+    JSON 객체로 읽을 수 없는 줄은 로그만 남기고 건너뜀 (한 줄 때문에 배치 전체가 실패하지 않도록)
+    건너뛴 줄의 페이지는 결과 처리 단계에서 '배치 응답 없음' 실패로 기록됨
+    """
     if isinstance(batch_output, str):
-        for line in batch_output.splitlines():
-            if line.strip():
-                yield json.loads(line)
+        for line_no, line in enumerate(batch_output.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError as exc:
+                logger.error(
+                    "배치 출력 %d번째 줄 JSON 파싱 실패, 건너뜀: %s", line_no, exc
+                )
+                continue
+            if not isinstance(parsed, dict):
+                logger.error(
+                    "배치 출력 %d번째 줄이 JSON 객체가 아님, 건너뜀: %s",
+                    line_no,
+                    type(parsed).__name__,
+                )
+                continue
+            yield parsed
     else:
         yield from batch_output
 
@@ -54,7 +73,7 @@ def index_by_custom_id(
 def parse_response_line(line: dict, keys: list[str]) -> dict:
     """배치 출력 한 줄에서 구조화 응답을 꺼내 SelectedExtractedFields로 검증
 
-    반환값의 Enum·날짜는 파이썬 객체로 변환됨
+    반환값의 Enum 및 날짜는 Python 객체로 변환됨
     """
     if line.get("error"):
         raise BatchResponseError(f"배치 요청 실패: {line['error']}")
@@ -65,16 +84,25 @@ def parse_response_line(line: dict, keys: list[str]) -> dict:
             f"응답 상태 코드 오류 ({response.get('status_code')}): {response.get('body')}"
         )
 
-    choice = response["body"]["choices"][0]
-    message = choice["message"]
+    # 응답 구조가 예상과 다르면 KeyError 대신 원인을 알 수 있는 실패 사유로 기록
+    choices = (response.get("body") or {}).get("choices") or []
+    if not choices:
+        raise BatchResponseError("응답 본문 형식 오류: choices 없음")
+    choice = choices[0] or {}
+    message = choice.get("message") or {}
+    if not message:
+        raise BatchResponseError("응답 본문 형식 오류: message 없음")
     if message.get("refusal"):
-        raise BatchResponseError(f"모델이 응답을 거부함: {message['refusal']}")
+        raise BatchResponseError(f"모델이 응답 거부: {message['refusal']}")
     if choice.get("finish_reason") != "stop":
-        raise BatchResponseError(f"응답이 완료되지 않음: {choice.get('finish_reason')}")
+        raise BatchResponseError(f"응답 미완료: {choice.get('finish_reason')}")
 
+    content = message.get("content")
+    if not content:
+        raise BatchResponseError("응답 본문 형식 오류: content 없음")
     model = ExtractedFields.select_fields(keys)
     try:
-        return model.model_validate_json(message["content"]).to_dict()
+        return model.model_validate_json(content).to_dict()
     except ValidationError as exc:
         raise BatchResponseError(f"응답 형식 오류: {exc}") from exc
 
