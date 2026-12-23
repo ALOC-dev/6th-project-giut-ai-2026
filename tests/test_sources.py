@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 import io
 import json
 from types import SimpleNamespace
@@ -19,6 +19,7 @@ from services.batch import request_lines
 from services.pipeline import collection
 from sources import SOURCES, find_source_by_url, get_source
 from sources.base import Source
+from sources import contest_korea
 from sources.contest_korea import _last_str_nos
 from storage import collector_state
 
@@ -246,15 +247,25 @@ def test_uos_posted_date(published_date, expected):
 
 
 @pytest.mark.parametrize(
-    "url, expected",
+    "str_no, expected",
     [
-        ("https://www.contestkorea.com/sub/view.php?str_no=202612200012", "2026-12-20"),
-        ("https://www.contestkorea.com/sub/view.php?str_no=202613400012", None),
-        ("https://www.contestkorea.com/sub/view.php", None),
+        ("202612200012", "2026-12-20"),
+        ("202612230001", "2026-12-23"),  # 오늘 게시
+        ("202612240001", None),  # 미래 날짜
+        ("202613400012", None),  # 없는 날짜
+        ("20261220", None),  # 일련번호 없음
+        ("12345", None),  # 형식이 다름
+        (None, None),  # str_no 없음
     ],
 )
-def test_contest_korea_posted_date(url, expected):
+def test_contest_korea_posted_date(str_no, expected, monkeypatch):
+    monkeypatch.setattr(contest_korea, "_today", lambda: date(2026, 12, 23))
+    url = "https://www.contestkorea.com/sub/view.php"
+    if str_no:
+        url += f"?str_no={str_no}"
+
     posted = get_source("contest_korea").posted_date({"source_url": url})
+
     assert (posted.isoformat() if posted else None) == expected
 
 
