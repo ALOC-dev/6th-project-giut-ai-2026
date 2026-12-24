@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
+from common.types import ActivityKind, Category, TargetParticipants
 from config.settings import settings
 from llm import batch_webhooks
 from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
@@ -259,9 +259,9 @@ def test_parse_response_line_refusal():
 
 def test_parse_response_line_converts_types():
     fields = batch_output.parse_response_line(ok_line("a", FULL), UOS_KEYS)
-    assert fields["target_participants"] is TargetParticipantsEnum.UNIV_ONLY
-    assert fields["activity_kind"] is ActivityKindEnum.CONTEST
-    assert fields["category"] == [CategoryEnum.IT_DEVELOP]
+    assert fields["target_participants"] is TargetParticipants.UNIV_ONLY
+    assert fields["activity_kind"] is ActivityKind.CONTEST
+    assert fields["category"] == [Category.IT_DEVELOP]
     assert fields["application_end_at"] == date(2099, 1, 10)
 
 
@@ -305,9 +305,9 @@ def test_merge_text_batch_results_routes_each_page():
     assert contexts["uos-0"]["host_organization"] == "서울시립대"
     # 이미지가 없으면 빈 필드가 있어도 바로 전송, 카테고리는 기타로 지정
     assert by_title["이미지없음"]["is_team"] is None
-    assert by_title["이미지없음"]["category"] == [CategoryEnum.ETC]
+    assert by_title["이미지없음"]["category"] == [Category.ETC]
     # S3에 문자열로 저장된 prefilled가 Enum·날짜로 변환됨
-    assert by_title["전부 파서 추출"]["activity_kind"] is ActivityKindEnum.CONTEST
+    assert by_title["전부 파서 추출"]["activity_kind"] is ActivityKind.CONTEST
     assert by_title["전부 파서 추출"]["application_end_at"] == date(2099, 1, 10)
     # 빈 대표 이미지 링크는 제외
     assert by_title["전부 파서 추출"]["images"] == ["detail.png"]
@@ -610,9 +610,9 @@ def test_process_image_batch_results(env):
     assert set(by_title) == {"이미지로채움", "이미지실패"}
 
     filled = by_title["이미지로채움"]
-    assert filled["activity_kind"] is ActivityKindEnum.HACKATHON
+    assert filled["activity_kind"] is ActivityKind.HACKATHON
     assert filled["application_end_at"] == date(2099, 3, 1)
-    assert filled["category"] == [CategoryEnum.DESIGN]
+    assert filled["category"] == [Category.DESIGN]
     # 이미지 응답의 null이 텍스트 단계 값을 덮어쓰지 않음
     assert filled["is_team"] is True
     assert filled["summary"] == "요약1"
@@ -620,7 +620,7 @@ def test_process_image_batch_results(env):
 
     fallback = by_title["이미지실패"]
     assert fallback["application_end_at"] is None
-    assert fallback["category"] == [CategoryEnum.ETC]
+    assert fallback["category"] == [Category.ETC]
 
     again = asyncio.run(image_stage.process_image_batch_results(output, IMAGE_KEY))
     assert again["skipped"] == "already_processed"

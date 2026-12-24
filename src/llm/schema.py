@@ -9,12 +9,12 @@ from pydantic import BaseModel, ConfigDict, create_model, field_validator
 from pydantic.dataclasses import dataclass
 from typing import Optional, get_type_hints
 
-from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
+from common.types import ActivityKind, Category, TargetParticipants
 
 logger = logging.getLogger(__name__)
 
 
-class SelectedExtractedFields(BaseModel):
+class ExtractedFieldsSubset(BaseModel):
     def to_dict(self) -> dict:
         return self.model_dump()
 
@@ -30,20 +30,20 @@ class SelectedExtractedFields(BaseModel):
 class ExtractedFields:
     title: Optional[str]
     host_organization: Optional[str]
-    target_participants: Optional[TargetParticipantsEnum]
+    target_participants: Optional[TargetParticipants]
     is_for_enrolled_only: Optional[bool]
     application_start_at: Optional[date]
     application_end_at: Optional[date]
     total_prize_amount: Optional[int]
     prize_info: Optional[str]
-    activity_kind: Optional[ActivityKindEnum]
-    category: Optional[list[CategoryEnum]]
+    activity_kind: Optional[ActivityKind]
+    category: Optional[list[Category]]
     is_team: Optional[bool]
     is_team_evidence: Optional[str]  # 팀 참가 가능하다고 판단한 근거 문장
     summary: Optional[str] = None
 
     @classmethod
-    def select_fields(cls, keys: list[str]) -> type[SelectedExtractedFields]:
+    def subset_model(cls, keys: list[str]) -> type[ExtractedFieldsSubset]:
         field_types = get_type_hints(cls)
         if not keys or len(keys) != len(set(keys)):
             raise ValueError("필드 이름을 중복 없이 하나 이상 지정해야 합니다")
@@ -64,7 +64,7 @@ class ExtractedFields:
 
         return create_model(
             f"{cls.__name__}Subset",
-            __base__=SelectedExtractedFields,
+            __base__=ExtractedFieldsSubset,
             __validators__=validators,
             **{key: (field_types[key], ...) for key in keys},
         )
@@ -82,22 +82,22 @@ class ExtractedFields:
     @classmethod
     def _validate_target_participants(
         cls, value: object
-    ) -> Optional[TargetParticipantsEnum]:
+    ) -> Optional[TargetParticipants]:
         if value is None:
             return None
         try:
-            return TargetParticipantsEnum(value)
+            return TargetParticipants(value)
         except (ValueError, TypeError):
             logger.warning("LLM 응답 참가대상 값 오류: %r", value)
             return None
 
     @field_validator("activity_kind", mode="before")
     @classmethod
-    def _validate_activity_kind(cls, value: object) -> Optional[ActivityKindEnum]:
+    def _validate_activity_kind(cls, value: object) -> Optional[ActivityKind]:
         if value is None:
             return None
         try:
-            return ActivityKindEnum(value)
+            return ActivityKind(value)
         except (ValueError, TypeError):
             logger.warning("LLM 응답 활동종류 값 오류: %r", value)
             return None
@@ -111,7 +111,7 @@ class ExtractedFields:
         categories = []
         for item in value:
             try:
-                categories.append(CategoryEnum(item))
+                categories.append(Category(item))
             except (ValueError, TypeError):
                 logger.warning("LLM 응답 활동분야 값 오류: %r", item)
         return categories

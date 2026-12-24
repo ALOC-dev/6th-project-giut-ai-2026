@@ -68,7 +68,7 @@ def normalize_hostname(url: str) -> str:
     return (urlparse(url).hostname or "").lower().removeprefix("www.").strip()
 
 
-def filter_official_url(blocks: list[dict], source_url: str) -> str | None:
+def pick_official_url(blocks: list[dict], source_url: str) -> str | None:
     """링크 목록 중 주최사 공식 홈페이지를 찾아 반환 (연관 공모전, 신청 폼, 주최사 SNS 등 제외)"""
     candidate_urls = []
     source_domain = normalize_hostname(source_url)

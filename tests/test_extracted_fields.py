@@ -4,7 +4,7 @@ from dataclasses import fields
 
 import pytest
 
-from llm.dto import ExtractedFields
+from llm.schema import ExtractedFields
 
 
 def _empty(**values) -> ExtractedFields:

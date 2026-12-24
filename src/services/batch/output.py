@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from common.types import BatchRequestType
 from config.settings import settings
-from llm.dto import ExtractedFields
+from llm.schema import ExtractedFields
 from storage.log_store import write_gpt_usage_log
 
 logger = logging.getLogger(__name__)
@@ -100,7 +100,7 @@ def parse_response_line(line: dict, keys: list[str]) -> dict:
     content = message.get("content")
     if not content:
         raise BatchResponseError("응답 본문 형식 오류: content 없음")
-    model = ExtractedFields.select_fields(keys)
+    model = ExtractedFields.subset_model(keys)
     try:
         return model.model_validate_json(content).to_dict()
     except ValidationError as exc:

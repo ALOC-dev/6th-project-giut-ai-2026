@@ -7,9 +7,9 @@ import logging
 import requests
 
 from api.dto import CompetitionBatchRequest
-from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
+from common.types import ActivityKind, Category, TargetParticipants
 from config.settings import settings
-from llm.dto import ExtractedFields
+from llm.schema import ExtractedFields
 from llm.prompts import FIELDS_DESCRIPTION
 from services.backend_client import is_permanent_error, post_competitions
 from storage.batch_context import save_batch_context
@@ -31,9 +31,9 @@ def ensure_valid_activity(fields: dict) -> None:
     activity_kind = fields.get("activity_kind")
 
     error_message = ""
-    if activity_kind == ActivityKindEnum.INVALID_ACTIVITY:
+    if activity_kind == ActivityKind.INVALID_ACTIVITY:
         error_message = "공모전 및 대외활동에 해당하지 않습니다."
-    elif target_participants == TargetParticipantsEnum.NONE:
+    elif target_participants == TargetParticipants.NONE:
         error_message = "대학(원)생이 참가할 수 없는 활동입니다."
     elif (
         application_end_at is not None
@@ -80,7 +80,7 @@ def deserialize_fields(fields: dict) -> dict:
     if not fields:
         return {}
     return (
-        ExtractedFields.select_fields(list(fields)).model_validate(fields).to_dict()
+        ExtractedFields.subset_model(list(fields)).model_validate(fields).to_dict()
     )
 
 
@@ -107,7 +107,7 @@ def finalize_competition(fields: dict) -> dict:
     """카테고리 기본값 지정 후 전송 전 개별 검증"""
     if not fields["category"]:
         # 카테고리 분류에 실패했을 경우 '기타'로 분류
-        fields["category"] = [CategoryEnum.ETC]
+        fields["category"] = [Category.ETC]
 
     # 백엔드 전송 시 한 건 때문에 전체 요청이 실패하지 않도록 미리 개별 검증
     CompetitionBatchRequest.model_validate(fields)

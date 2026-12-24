@@ -5,7 +5,7 @@
 from openai.lib._parsing._completions import type_to_response_format_param
 
 from common.types import BatchRequestType
-from llm.dto import ExtractedFields
+from llm.schema import ExtractedFields
 from llm.openai_client import EXTRACTION_REQUEST_PARAMS
 from llm.prompts import FIELDS_DESCRIPTION
 from sources import get_source
@@ -84,7 +84,7 @@ def _request_line(
         ],
         # chat.completions.parse()가 pydantic 모델을 변환하는 방식과 동일
         "response_format": type_to_response_format_param(
-            ExtractedFields.select_fields(keys)
+            ExtractedFields.subset_model(keys)
         ),
     }
     if prompt_cache_key:

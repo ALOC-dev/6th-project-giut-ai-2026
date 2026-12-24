@@ -15,14 +15,14 @@ from sources.base import Source
 
 logger = logging.getLogger(__name__)
 
-CONTEST_KOREA_CONTEST_LIST = (
+CONTEST_LIST = (
     "https://www.contestkorea.com/sub/list.php?int_gbn=1"  # 공모전/대회
 )
-CONTEST_KOREA_ACTIVITY_LIST = (
+ACTIVITY_LIST = (
     "https://www.contestkorea.com/sub/list.php?int_gbn=2"  # 대외활동
 )
-CONTEST_KOREA_SCAN_LIMIT = 30  # 각 목록 앞 30개에서 새 게시물만 선택
-CONTEST_KOREA_FILTERS = {  # 공모전 검색 조건
+SCAN_LIMIT = 30  # 각 목록 앞 30개에서 새 게시물만 선택
+FILTERS = {  # 공모전 검색 조건
     "Txt_sortkey": "a.int_sort",
     "Txt_sortword": "desc",
     "Txt_code1[0]": "26",  # 누구나
@@ -34,9 +34,9 @@ CONTEST_KOREA_FILTERS = {  # 공모전 검색 조건
     "Txt_area[2]": "31",  # 서울
 }
 
-CONTEST_KOREA_LISTS = {
-    "contest": CONTEST_KOREA_CONTEST_LIST,
-    "activity": CONTEST_KOREA_ACTIVITY_LIST,
+LISTS = {
+    "contest": CONTEST_LIST,
+    "activity": ACTIVITY_LIST,
 }
 
 
@@ -55,12 +55,12 @@ async def _contest_korea_detail_urls(list_url: str, last_str_no: int) -> list[st
     seen_urls = set()
     scanned_entries = 0
 
-    while page_url and scanned_entries < CONTEST_KOREA_SCAN_LIMIT:
+    while page_url and scanned_entries < SCAN_LIMIT:
         response = await asyncio.to_thread(
             requests.get,
             page_url,
             params=(
-                {"int_gbn": int_gbn, **CONTEST_KOREA_FILTERS} if first_page else None
+                {"int_gbn": int_gbn, **FILTERS} if first_page else None
             ),
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=30,
@@ -72,8 +72,8 @@ async def _contest_korea_detail_urls(list_url: str, last_str_no: int) -> list[st
         if not entries:
             break
 
-        # 사이트의 목록 순서는 게시일 순서가 아니므로 오래된 글이 나와도 CONTEST_KOREA_SCAN_LIMIT 범위 내에서 계속 확인
-        candidates = entries[: CONTEST_KOREA_SCAN_LIMIT - scanned_entries]
+        # 사이트의 목록 순서는 게시일 순서가 아니므로 오래된 글이 나와도 SCAN_LIMIT 범위 내에서 계속 확인
+        candidates = entries[: SCAN_LIMIT - scanned_entries]
         scanned_entries += len(candidates)
         for entry in candidates:
             url = urljoin(response.url, entry["href"])
@@ -86,7 +86,7 @@ async def _contest_korea_detail_urls(list_url: str, last_str_no: int) -> list[st
                 seen_urls.add(url)
                 detail_urls.append(url)
 
-        if scanned_entries >= CONTEST_KOREA_SCAN_LIMIT:
+        if scanned_entries >= SCAN_LIMIT:
             break
 
         current_page = int(parse_qs(urlparse(response.url).query).get("page", ["1"])[0])
@@ -113,7 +113,7 @@ def _last_str_nos(state, window_start: datetime) -> dict[str, int]:
     saved = state if isinstance(state, dict) else {}
     return {
         name: int(saved[name]) if str(saved.get(name, "")).isdigit() else default
-        for name in CONTEST_KOREA_LISTS
+        for name in LISTS
     }
 
 
@@ -129,11 +129,11 @@ class ContestKoreaSource(Source):
         수집 상태: {목록 이름: 마지막으로 수집한 str_no}
         """
         last_str_nos = _last_str_nos(state, start)
-        names = list(CONTEST_KOREA_LISTS)
+        names = list(LISTS)
         url_lists = await asyncio.gather(
             *(
                 _contest_korea_detail_urls(
-                    CONTEST_KOREA_LISTS[name], last_str_nos[name]
+                    LISTS[name], last_str_nos[name]
                 )
                 for name in names
             )

@@ -15,13 +15,13 @@ class UrlType(Enum):
     OFFICIAL = "OFFICIAL"
 
 
-class TargetParticipantsEnum(Enum):
+class TargetParticipants(Enum):
     UNIV_ONLY = "대학생만 가능"
     ALL = "대학생 및 일반인"
     NONE = "대학생 참여 불가능"
 
 
-class ActivityKindEnum(Enum):
+class ActivityKind(Enum):
     CONTEST = "공모전"
     COMPETITION = "경진대회"
     HACKATHON = "해커톤"
@@ -36,7 +36,7 @@ class ActivityKindEnum(Enum):
     # INTERNSHIP = "인턴/직무체험" #확정아님
 
 
-class CategoryEnum(Enum):
+class Category(Enum):
     IDEA = "기획/아이디어"
     MARKETING = "홍보/마케팅"
     AI_DATA = "AI/데이터"

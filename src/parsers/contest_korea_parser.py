@@ -10,18 +10,18 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup, Tag
 
-from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum, UrlType
+from common.types import ActivityKind, Category, TargetParticipants, UrlType
 
 CATEGORY_MAPPINGS = {
-    "문학•문예": [CategoryEnum.LITERATURE],
-    "네이밍•슬로건": [CategoryEnum.IDEA],
+    "문학•문예": [Category.LITERATURE],
+    "네이밍•슬로건": [Category.IDEA],
     "학문•과학•IT": None,
-    "스포츠": [CategoryEnum.CULTURE_ARTS],
-    "음악•콩쿠르•댄스": [CategoryEnum.CULTURE_ARTS],
-    "미술•디자인•웹툰": [CategoryEnum.DESIGN, CategoryEnum.CULTURE_ARTS],
-    "사진•영상•영화제": [CategoryEnum.PHOTO_CONTENTS],
-    "아이디어•건축•창업": [CategoryEnum.IDEA],
-    "요리•뷰티•배우•오디션": [CategoryEnum.CULTURE_ARTS],
+    "스포츠": [Category.CULTURE_ARTS],
+    "음악•콩쿠르•댄스": [Category.CULTURE_ARTS],
+    "미술•디자인•웹툰": [Category.DESIGN, Category.CULTURE_ARTS],
+    "사진•영상•영화제": [Category.PHOTO_CONTENTS],
+    "아이디어•건축•창업": [Category.IDEA],
+    "요리•뷰티•배우•오디션": [Category.CULTURE_ARTS],
     "The 다양한 분야": None,
 }
 
@@ -103,26 +103,26 @@ def _prize_info(prize: str | None) -> str | None:
     return prize
 
 
-def _target_participants(target_text: str) -> TargetParticipantsEnum | None:
+def _target_participants(target_text: str) -> TargetParticipants | None:
     target_list = [t.strip() for t in target_text.split(",")]
     if all(target in {"대학생", "대학원생"} for target in target_list):
-        return TargetParticipantsEnum.UNIV_ONLY
+        return TargetParticipants.UNIV_ONLY
     elif any(target in {"누구나", "대학생", "일반인"} for target in target_list):
-        return TargetParticipantsEnum.ALL
+        return TargetParticipants.ALL
     elif any(target.find("해당자") != -1 for target in target_list):
         return None
     else:
-        return TargetParticipantsEnum.NONE
+        return TargetParticipants.NONE
 
 
-def _activity_kind(title: str) -> ActivityKindEnum | None:
-    for activity_kind in ActivityKindEnum:
+def _activity_kind(title: str) -> ActivityKind | None:
+    for activity_kind in ActivityKind:
         if title.find(activity_kind.value) != -1:
             return activity_kind
     return None
 
 
-def _category(category: str, collect_source: str) -> list[CategoryEnum] | None:
+def _category(category: str, collect_source: str) -> list[Category] | None:
     if collect_source == "contest":
         return CATEGORY_MAPPINGS.get(category)
     elif collect_source == "activity":
