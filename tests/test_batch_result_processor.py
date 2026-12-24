@@ -153,6 +153,20 @@ class FakeEnv:
             monkeypatch.setattr(module, "save_batch_context", self.save)
         for module in (text_stage, image_stage, dispatcher):
             monkeypatch.setattr(module, "load_batch_context", self.load)
+        # 처리 잠금 (잠금 동작 자체는 test_processing_lock.py에서 검증)
+        self.locks: set[str] = set()
+        self.lock_history: list[str] = []
+
+        def acquire(key, expires_at):
+            assert expires_at.utcoffset() is not None
+            if key in self.locks:
+                return False
+            self.locks.add(key)
+            self.lock_history.append(key)
+            return True
+
+        monkeypatch.setattr(dispatcher, "acquire_processing_lock", acquire)
+        monkeypatch.setattr(dispatcher, "release_processing_lock", self.locks.discard)
         monkeypatch.setattr(finalize, "post_competitions", post)
         monkeypatch.setattr(text_stage, "save_collector_state", self.state_saves.append)
         monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
@@ -669,6 +683,78 @@ def test_process_completed_batch_routing(env, monkeypatch):
         ("text", TEXT_KEY, 1),
         ("image", IMAGE_KEY, 1),
     ]
+    # 다른 종류의 배치는 잠금을 잡지 않음 (해당 종류 라우트의 처리를 막지 않도록)
+    assert env.lock_history == [TEXT_KEY, TEXT_KEY, IMAGE_KEY]
+    assert env.locks == set()
+
+
+def test_concurrent_duplicate_webhooks_process_once(env, monkeypatch):
+    """같은 배치 웹훅이 동시에 두 번 처리되면 하나만 처리하고 나머지는 건너뜀"""
+    calls = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_text(lines, key, batch_created_at):
+        calls.append(key)
+        started.set()
+        await release.wait()
+        return {"ok": "text"}
+
+    monkeypatch.setitem(dispatcher._PROCESSORS, "text", slow_text)
+    env.add_batch(
+        "b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, ""
+    )
+
+    async def run_both():
+        first = asyncio.create_task(dispatcher.process_completed_batch("b-text", "text"))
+        await started.wait()
+        # 첫 실행이 처리 중일 때 들어온 중복 웹훅
+        second = await dispatcher.process_completed_batch("b-text", "text")
+        release.set()
+        return await first, second
+
+    first, second = asyncio.run(run_both())
+
+    assert first == {"ok": "text"}
+    assert second == {"skipped": "in_progress", "context_s3_key": TEXT_KEY}
+    assert calls == [TEXT_KEY]
+    assert env.locks == set()  # 처리가 끝나면 잠금 해제
+
+
+def test_processing_lock_released_after_failure(env, monkeypatch):
+    """처리 중 예외가 나도 잠금을 풀어 Lambda 재시도가 다시 처리할 수 있음"""
+
+    async def boom(lines, key, batch_created_at):
+        raise RuntimeError("s3 down")
+
+    monkeypatch.setitem(dispatcher._PROCESSORS, "text", boom)
+    env.add_batch(
+        "b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, ""
+    )
+
+    with pytest.raises(RuntimeError, match="s3 down"):
+        asyncio.run(dispatcher.process_completed_batch("b-text", "text"))
+    assert env.locks == set()
+
+
+def test_processing_lock_release_failure_keeps_result(env, monkeypatch):
+    """잠금 해제가 실패해도 처리 결과는 그대로 반환 (잠금은 만료 후 넘겨받음)"""
+
+    async def fake_text(lines, key, batch_created_at):
+        return {"ok": "text"}
+
+    def failing_release(key):
+        raise RuntimeError("s3 down")
+
+    monkeypatch.setitem(dispatcher._PROCESSORS, "text", fake_text)
+    monkeypatch.setattr(dispatcher, "release_processing_lock", failing_release)
+    env.add_batch(
+        "b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, ""
+    )
+
+    assert asyncio.run(dispatcher.process_completed_batch("b-text", "text")) == {
+        "ok": "text"
+    }
 
 
 # ---------- 부분 실패·재처리 ----------
@@ -866,6 +952,7 @@ def test_in_progress_batch_is_skipped(env):
     )
     assert asyncio.run(dispatcher.process_completed_batch("b-run", "image")) is None
     assert env.posted == []
+    assert env.lock_history == []  # 진행 중인 배치는 잠금을 잡지 않음
 
 
 def _http_error(status_code: int) -> requests.HTTPError:

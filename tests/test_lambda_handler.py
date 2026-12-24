@@ -1,5 +1,6 @@
+import asyncio
 import base64
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import hmac
 import json
@@ -255,20 +256,45 @@ def test_enqueue_raises_on_unexpected_status(monkeypatch):
 def test_batch_task_event_runs_processing(monkeypatch):
     calls = []
 
-    async def fake_process(batch_id, request_type):
-        calls.append((batch_id, request_type))
+    async def fake_process(batch_id, request_type, lock_expires_at):
+        calls.append((batch_id, request_type, lock_expires_at))
         return {"sent": 1}
 
     monkeypatch.setattr(batch_task, "process_completed_batch", fake_process)
     monkeypatch.setattr(main, "flush_logs", lambda: None)
     event = {"task": "process_batch", "batch_id": "batch_1", "request_type": "text"}
+    # 실제 Lambda 컨텍스트처럼 남은 실행 시간을 알려 줌 (5분)
+    context = SimpleNamespace(
+        invoked_function_arn=FUNCTION_ARN, get_remaining_time_in_millis=lambda: 300_000
+    )
 
-    assert main.lambda_handler(event, CONTEXT) == {"sent": 1}
-    assert calls == [("batch_1", "text")]
+    before = datetime.now(settings.TIMEZONE)
+    assert main.lambda_handler(event, context) == {"sent": 1}
+    after = datetime.now(settings.TIMEZONE)
+
+    [(batch_id, request_type, lock_expires_at)] = calls
+    assert (batch_id, request_type) == ("batch_1", "text")
+    # 처리 잠금은 이 실행이 강제 종료되는 시각에 만료
+    assert before + timedelta(minutes=5) <= lock_expires_at <= after + timedelta(minutes=5)
+
+
+def test_batch_task_without_lambda_context_has_no_deadline(monkeypatch):
+    calls = []
+
+    async def fake_process(batch_id, request_type, lock_expires_at):
+        calls.append(lock_expires_at)
+
+    monkeypatch.setattr(batch_task, "process_completed_batch", fake_process)
+    asyncio.run(
+        batch_task.run_batch_task(
+            {"task": "process_batch", "batch_id": "b", "request_type": "image"}, CONTEXT
+        )
+    )
+    assert calls == [None]  # dispatcher가 Lambda 최대 제한시간 기준으로 정함
 
 
 def test_batch_task_errors_propagate_for_lambda_retry(monkeypatch):
-    async def boom(batch_id, request_type):
+    async def boom(batch_id, request_type, lock_expires_at):
         raise RuntimeError("S3 down")
 
     monkeypatch.setattr(batch_task, "process_completed_batch", boom)
