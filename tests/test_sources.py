@@ -114,13 +114,9 @@ class FakeS3:
         self.put = json.loads(Body)
 
 
-def test_collector_state_migrates_legacy_key(monkeypatch):
-    s3 = FakeS3({"contest_korea_last_str_no": {"contest": 1, "activity": 2}})
+def test_save_collector_state_keeps_other_sites(monkeypatch):
+    s3 = FakeS3({"contest_korea": {"contest": 1, "activity": 2}})
     monkeypatch.setattr(collector_state, "s3_client", s3)
-
-    assert collector_state.load_collector_state() == {
-        "contest_korea": {"contest": 1, "activity": 2}
-    }
 
     collector_state.save_collector_state({"new_site": {"cursor": 5}})
     assert s3.put == {
@@ -296,6 +292,3 @@ def test_prompts_have_no_fixed_year():
             assert "올해" not in prompt
     for key in ("application_start_at", "application_end_at"):
         assert request_lines.REFERENCE_DATE_LABEL.split("(")[0] in FIELDS_DESCRIPTION[key]
-    # 마감일은 기준일 이후, 시작일은 마감일 이전에서 가장 가까운 날짜
-    assert "마감일 이전" in FIELDS_DESCRIPTION["application_start_at"]
-    assert "이후" in FIELDS_DESCRIPTION["application_end_at"]

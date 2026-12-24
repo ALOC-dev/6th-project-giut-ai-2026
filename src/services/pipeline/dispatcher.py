@@ -4,7 +4,7 @@
 """
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import logging
 from typing import Any
 
@@ -16,8 +16,12 @@ from services.batch.output import iter_output_lines, log_batch_usage
 from services.pipeline.image_stage import process_image_batch_results
 from services.pipeline.text_stage import process_text_batch_results
 from storage.batch_context import load_batch_context, save_batch_context
+from storage.processing_lock import acquire_processing_lock, release_processing_lock
 
 logger = logging.getLogger(__name__)
+
+# Lambda 제한시간 설정 가능 최댓값 (실행 종료 시각을 알 수 없을 때 처리 잠금 만료 기준)
+LAMBDA_MAX_TIMEOUT = timedelta(minutes=15)
 
 # 더 이상 진행되지 않는 실패 상태 (expired는 일부 요청 결과가 있을 수 있음)
 _TERMINAL_FAILURE_STATUSES = ("failed", "expired", "cancelled")
@@ -30,8 +34,14 @@ _PROCESSORS = {
 }
 
 
+class BatchLockedError(RuntimeError):
+    """다른 실행이 같은 배치 컨텍스트를 처리 중이라 처리하지 못함 (Lambda 재시도 대상)"""
+
+
 async def process_completed_batch(
-    batch_id: str, request_type: BatchRequestType
+    batch_id: str,
+    request_type: BatchRequestType,
+    lock_expires_at: datetime | None = None,
 ) -> dict | None:
     """웹훅 라우트(/text, /images)에서 받은 배치 id를 종류에 맞는 결과 처리 함수로 실행
 
@@ -40,6 +50,11 @@ async def process_completed_batch(
     (request_type이 없는 배치는 이전에 제출된 텍스트 배치로 간주)
 
     완료되지 않고 종료된 배치(failed, expired, cancelled)는 _handle_unfinished_batch에서 처리
+
+    lock_expires_at: 처리 잠금 만료 시각 = 이 Lambda 실행의 종료 시각
+        (없으면 Lambda 최대 제한시간 기준)
+
+    다른 실행이 처리 중이면 BatchLockedError 발생
     """
     batch = await client.batches.retrieve(batch_id)
     metadata = batch.metadata or {}
@@ -58,6 +73,33 @@ async def process_completed_batch(
     if not context_s3_key:
         raise RuntimeError(f"배치 metadata에 context_s3_key가 없음: {batch_id}")
 
+    # 웹훅이 동시에 중복 수신되면 하나만 처리. 나머지는 정상 종료하지 않고 예외를 내
+    # Lambda 비동기 재시도에 맡김 (잠금을 잡은 실행이 끝내 실패해도 배치가 유실되지 않도록.
+    # 그 실행이 성공했다면 재시도는 이미 처리된 컨텍스트로 보고 건너뜀)
+    if lock_expires_at is None:
+        lock_expires_at = datetime.now(settings.TIMEZONE) + LAMBDA_MAX_TIMEOUT
+    acquired = await asyncio.to_thread(
+        acquire_processing_lock, context_s3_key, lock_expires_at
+    )
+    if not acquired:
+        raise BatchLockedError(
+            f"다른 실행이 처리 중인 {request_type} 배치 컨텍스트, 재시도 필요: "
+            f"{context_s3_key} ({batch_id})"
+        )
+    try:
+        return await _process_batch(batch, request_type, context_s3_key)
+    finally:
+        try:
+            await asyncio.to_thread(release_processing_lock, context_s3_key)
+        except Exception:
+            # 처리 결과(또는 원래 예외)를 가리지 않도록 로그만 남김 (잠금은 만료 후 넘겨받을 수 있음)
+            logger.exception("처리 잠금 해제 실패: %s", context_s3_key)
+
+
+async def _process_batch(
+    batch, request_type: BatchRequestType, context_s3_key: str
+) -> dict | None:
+    """처리 잠금을 잡은 상태에서 배치 결과 파일을 받아 종류별 처리 함수로 넘김"""
     lines: list[dict[str, Any]] = []
     for file_id in (batch.output_file_id, batch.error_file_id):
         if file_id:

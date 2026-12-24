@@ -8,6 +8,7 @@
 필요한 권한: Lambda 실행 역할에 자기 자신에 대한 lambda:InvokeFunction
 """
 
+from datetime import datetime, timedelta
 import json
 import logging
 import os
@@ -67,8 +68,19 @@ def enqueue_batch_task(
     logger.info("%s 배치 처리 요청: %s (웹훅 %s)", request_type, batch_id, event_id)
 
 
-async def run_batch_task(event: dict) -> dict | None:
-    """비동기 호출된 배치 결과 처리 실행 (예외는 그대로 전파해 Lambda 재시도에 맡김)"""
+def _invocation_deadline(context) -> datetime | None:
+    """이 Lambda 실행이 제한시간으로 강제 종료되는 시각 (컨텍스트가 없으면 None)"""
+    get_remaining = getattr(context, "get_remaining_time_in_millis", None)
+    if get_remaining is None:
+        return None
+    return datetime.now(settings.TIMEZONE) + timedelta(milliseconds=get_remaining())
+
+
+async def run_batch_task(event: dict, context=None) -> dict | None:
+    """비동기 호출된 배치 결과 처리 실행 (예외는 그대로 전파해 Lambda 재시도에 맡김)
+
+    context: Lambda 컨텍스트 (실행 종료 시각을 처리 잠금 만료 시각으로 사용)
+    """
     batch_id = event.get("batch_id")
     request_type = event.get("request_type")
     if not batch_id or request_type not in BATCH_WEBHOOK_PATHS:
@@ -79,4 +91,6 @@ async def run_batch_task(event: dict) -> dict | None:
         batch_id,
         event.get("webhook_event_id"),
     )
-    return await process_completed_batch(batch_id, request_type)
+    return await process_completed_batch(
+        batch_id, request_type, lock_expires_at=_invocation_deadline(context)
+    )

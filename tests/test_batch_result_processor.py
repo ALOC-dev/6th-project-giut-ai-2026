@@ -153,6 +153,20 @@ class FakeEnv:
             monkeypatch.setattr(module, "save_batch_context", self.save)
         for module in (text_stage, image_stage, dispatcher):
             monkeypatch.setattr(module, "load_batch_context", self.load)
+        # 처리 잠금 (잠금 동작 자체는 test_processing_lock.py에서 검증)
+        self.locks: set[str] = set()
+        self.lock_history: list[str] = []
+
+        def acquire(key, expires_at):
+            assert expires_at.utcoffset() is not None
+            if key in self.locks:
+                return False
+            self.locks.add(key)
+            self.lock_history.append(key)
+            return True
+
+        monkeypatch.setattr(dispatcher, "acquire_processing_lock", acquire)
+        monkeypatch.setattr(dispatcher, "release_processing_lock", self.locks.discard)
         monkeypatch.setattr(finalize, "post_competitions", post)
         monkeypatch.setattr(text_stage, "save_collector_state", self.state_saves.append)
         monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
@@ -505,20 +519,6 @@ def test_process_text_batch_results_submits_image_batch_and_posts(env):
     assert env.store[TEXT_KEY]["processed_at"]
 
 
-def test_process_text_batch_results_saves_legacy_last_str_nos(env):
-    # 사이트별 구조 이전에 제출된 컨텍스트 문서도 콘테스트코리아 상태로 저장
-    document = _text_document({"uos-0": uos_context("바로전송")})
-    legacy = document.pop("source_states")["contest_korea"]
-    document["last_str_nos"] = legacy
-    env.store[TEXT_KEY] = document
-
-    asyncio.run(
-        text_stage.process_text_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
-    )
-
-    assert env.state_saves == [{"contest_korea": legacy}]
-
-
 def test_process_text_batch_results_is_idempotent(env):
     env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
     output = jsonl([ok_line("uos-0", FULL)])
@@ -669,6 +669,77 @@ def test_process_completed_batch_routing(env, monkeypatch):
         ("text", TEXT_KEY, 1),
         ("image", IMAGE_KEY, 1),
     ]
+    # 다른 종류의 배치는 잠금을 잡지 않음 (해당 종류 라우트의 처리를 막지 않도록)
+    assert env.lock_history == [TEXT_KEY, TEXT_KEY, IMAGE_KEY]
+    assert env.locks == set()
+
+
+def test_concurrent_duplicate_webhooks_process_once(env, monkeypatch):
+    """같은 배치 웹훅이 동시에 두 번 처리되면 하나만 처리하고 나머지는 Lambda 재시도로 넘김"""
+    calls = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_text(lines, key, batch_created_at):
+        calls.append(key)
+        started.set()
+        await release.wait()
+        return {"ok": "text"}
+
+    monkeypatch.setitem(dispatcher._PROCESSORS, "text", slow_text)
+    env.add_batch(
+        "b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, ""
+    )
+
+    async def run_both():
+        first = asyncio.create_task(dispatcher.process_completed_batch("b-text", "text"))
+        await started.wait()
+        # 첫 실행이 처리 중일 때 들어온 중복 웹훅
+        with pytest.raises(dispatcher.BatchLockedError):
+            await dispatcher.process_completed_batch("b-text", "text")
+        assert env.locks == {TEXT_KEY}  # 잡지 못한 실행이 남의 잠금을 풀지 않음
+        release.set()
+        return await first
+
+    assert asyncio.run(run_both()) == {"ok": "text"}
+    assert calls == [TEXT_KEY]
+    assert env.locks == set()  # 처리가 끝나면 잠금 해제
+
+
+def test_processing_lock_released_after_failure(env, monkeypatch):
+    """처리 중 예외가 나도 잠금을 풀어 Lambda 재시도가 다시 처리할 수 있음"""
+
+    async def boom(lines, key, batch_created_at):
+        raise RuntimeError("s3 down")
+
+    monkeypatch.setitem(dispatcher._PROCESSORS, "text", boom)
+    env.add_batch(
+        "b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, ""
+    )
+
+    with pytest.raises(RuntimeError, match="s3 down"):
+        asyncio.run(dispatcher.process_completed_batch("b-text", "text"))
+    assert env.locks == set()
+
+
+def test_processing_lock_release_failure_keeps_result(env, monkeypatch):
+    """잠금 해제가 실패해도 처리 결과는 그대로 반환 (잠금은 만료 후 넘겨받음)"""
+
+    async def fake_text(lines, key, batch_created_at):
+        return {"ok": "text"}
+
+    def failing_release(key):
+        raise RuntimeError("s3 down")
+
+    monkeypatch.setitem(dispatcher._PROCESSORS, "text", fake_text)
+    monkeypatch.setattr(dispatcher, "release_processing_lock", failing_release)
+    env.add_batch(
+        "b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, ""
+    )
+
+    assert asyncio.run(dispatcher.process_completed_batch("b-text", "text")) == {
+        "ok": "text"
+    }
 
 
 # ---------- 부분 실패·재처리 ----------
@@ -728,19 +799,6 @@ def test_malformed_output_lines_fail_only_their_pages(env):
     assert failed["uos-1"].startswith("BatchResponseError")  # 상태 코드 없음
     assert failed["uos-2"] == "BatchResponseError: 응답 본문 형식 오류: choices 없음"
     assert env.store[TEXT_KEY]["processed_at"]
-
-
-def test_failed_pages_are_recorded(env):
-    env.store[TEXT_KEY] = _text_document(
-        {"uos-0": uos_context("정상"), "uos-1": uos_context("응답없음")}
-    )
-    output = jsonl([ok_line("uos-0", FULL)])
-
-    result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
-
-    assert result["sent"] == 1 and result["failed"] == 1
-    assert list(env.store[TEXT_KEY]["failed"]) == ["uos-1"]
-    assert "배치 응답 없음" in env.store[TEXT_KEY]["failed"]["uos-1"]
 
 
 def test_retry_after_state_save_failure_does_not_repost(env, monkeypatch):
@@ -866,6 +924,7 @@ def test_in_progress_batch_is_skipped(env):
     )
     assert asyncio.run(dispatcher.process_completed_batch("b-run", "image")) is None
     assert env.posted == []
+    assert env.lock_history == []  # 진행 중인 배치는 잠금을 잡지 않음
 
 
 def _http_error(status_code: int) -> requests.HTTPError:

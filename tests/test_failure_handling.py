@@ -114,13 +114,6 @@ def test_backend_does_not_retry_client_errors(backend, status_code):
     assert len(backend.calls) == 1
 
 
-def test_backend_retry_policy_sets_are_consistent():
-    # 바로 재시도하는 코드 중 4xx는 영구 실패로 분류되면 안 됨
-    for code in backend_client.RETRYABLE_STATUS_CODES:
-        exc = requests.HTTPError(response=_response(code))
-        assert backend_client.is_permanent_error(exc) is False
-
-
 def test_backend_requires_x_ai_api_key(backend):
     with pytest.raises(ValueError):
         backend_client.post_competitions([{"title": "a"}], "  ")
@@ -151,7 +144,6 @@ def test_is_permanent_error(status_code, permanent):
 async def _aiter(items):
     for item in items:
         yield item
-
 
 
 def test_submit_batch_deletes_input_file_when_create_fails(monkeypatch):

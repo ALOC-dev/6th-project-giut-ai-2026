@@ -98,15 +98,6 @@ def merge_text_batch_results(
     return competitions, image_contexts, image_lines
 
 
-def _source_states(document: dict) -> dict:
-    """컨텍스트 문서의 사이트별 수집 상태 (사이트별 구조 이전에 제출된 문서의 last_str_nos도 지원)"""
-    if "source_states" in document:
-        return document["source_states"] or {}
-    if document.get("last_str_nos"):
-        return {"contest_korea": document["last_str_nos"]}
-    return {}
-
-
 async def process_text_batch_results(
     batch_output: str | Iterable[dict],
     context_s3_key: str,
@@ -163,7 +154,7 @@ async def process_text_batch_results(
             len(image_lines),
         )
 
-    source_states = _source_states(document)
+    source_states = document.get("source_states")
     if source_states:
         await asyncio.to_thread(save_collector_state, source_states)
     document["failed"] = failed
