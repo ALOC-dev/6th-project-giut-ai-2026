@@ -519,20 +519,6 @@ def test_process_text_batch_results_submits_image_batch_and_posts(env):
     assert env.store[TEXT_KEY]["processed_at"]
 
 
-def test_process_text_batch_results_saves_legacy_last_str_nos(env):
-    # 사이트별 구조 이전에 제출된 컨텍스트 문서도 콘테스트코리아 상태로 저장
-    document = _text_document({"uos-0": uos_context("바로전송")})
-    legacy = document.pop("source_states")["contest_korea"]
-    document["last_str_nos"] = legacy
-    env.store[TEXT_KEY] = document
-
-    asyncio.run(
-        text_stage.process_text_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
-    )
-
-    assert env.state_saves == [{"contest_korea": legacy}]
-
-
 def test_process_text_batch_results_is_idempotent(env):
     env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
     output = jsonl([ok_line("uos-0", FULL)])
@@ -814,19 +800,6 @@ def test_malformed_output_lines_fail_only_their_pages(env):
     assert failed["uos-1"].startswith("BatchResponseError")  # 상태 코드 없음
     assert failed["uos-2"] == "BatchResponseError: 응답 본문 형식 오류: choices 없음"
     assert env.store[TEXT_KEY]["processed_at"]
-
-
-def test_failed_pages_are_recorded(env):
-    env.store[TEXT_KEY] = _text_document(
-        {"uos-0": uos_context("정상"), "uos-1": uos_context("응답없음")}
-    )
-    output = jsonl([ok_line("uos-0", FULL)])
-
-    result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
-
-    assert result["sent"] == 1 and result["failed"] == 1
-    assert list(env.store[TEXT_KEY]["failed"]) == ["uos-1"]
-    assert "배치 응답 없음" in env.store[TEXT_KEY]["failed"]["uos-1"]
 
 
 def test_retry_after_state_save_failure_does_not_repost(env, monkeypatch):

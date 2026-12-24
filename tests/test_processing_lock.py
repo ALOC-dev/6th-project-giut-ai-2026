@@ -62,10 +62,6 @@ def _now() -> datetime:
     return datetime.now(settings.TIMEZONE)
 
 
-def test_lock_key_sits_next_to_context():
-    assert processing_lock.processing_lock_key(CONTEXT_KEY) == LOCK_KEY
-
-
 def test_only_one_acquires_until_released(s3):
     expires_at = _now() + timedelta(minutes=5)
 

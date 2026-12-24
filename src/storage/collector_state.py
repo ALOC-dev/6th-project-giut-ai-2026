@@ -13,10 +13,6 @@ from config.settings import settings
 from storage.s3 import s3_client
 
 
-# 사이트별 구조로 바꾸기 전 형식의 키 → 사이트 이름
-_LEGACY_KEYS = {"contest_korea_last_str_no": "contest_korea"}
-
-
 def load_collector_state() -> dict[str, Any]:
     """사이트 이름별 수집 상태 로드
 
@@ -38,11 +34,6 @@ def load_collector_state() -> dict[str, Any]:
         raise ValueError(
             f"수집 상태가 JSON 객체가 아님: {settings.COLLECTOR_STATE_S3_KEY}"
         )
-
-    for legacy_key, name in _LEGACY_KEYS.items():
-        if legacy_key in state:
-            state.setdefault(name, state[legacy_key])
-            del state[legacy_key]
     return state
 
 
