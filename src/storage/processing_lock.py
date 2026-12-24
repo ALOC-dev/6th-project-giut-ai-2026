@@ -88,8 +88,14 @@ def acquire_processing_lock(context_s3_key: str, expires_at: datetime) -> bool:
         held_until,
         key,
     )
-    # 같은 만료 잠금을 여러 실행이 넘겨받으려 해도 ETag가 바뀌므로 하나만 성공
-    return _put_lock(key, expires_at, IfMatch=response["ETag"])
+    try:
+        # 같은 만료 잠금을 여러 실행이 넘겨받으려 해도 ETag가 바뀌므로 하나만 성공
+        return _put_lock(key, expires_at, IfMatch=response["ETag"])
+    except ClientError as exc:
+        if _error_code(exc) != "NoSuchKey":
+            raise
+        # 넘겨받는 사이 잠금이 삭제된 경우(IfMatch 대상이 없으면 S3가 404 반환) 새로 생성 시도
+        return _put_lock(key, expires_at, IfNoneMatch="*")
 
 
 def release_processing_lock(context_s3_key: str) -> None:

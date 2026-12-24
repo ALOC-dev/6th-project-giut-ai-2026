@@ -31,7 +31,9 @@ class FakeS3:
         current = self.objects.get(Key)
         if IfNoneMatch == "*" and current is not None:
             raise _client_error("PreconditionFailed")
-        if IfMatch is not None and (current is None or current[1] != IfMatch):
+        if IfMatch is not None and current is None:
+            raise _client_error("NoSuchKey")  # 실제 S3도 대상이 없으면 412가 아닌 404
+        if IfMatch is not None and current[1] != IfMatch:
             raise _client_error("PreconditionFailed")
         self.version += 1
         self.objects[Key] = (Body, f'"etag-{self.version}"')
@@ -120,6 +122,47 @@ def test_only_one_takes_over_expired_lock(s3):
         )
 
     s3.after_get = other_takes_over
+
+    assert processing_lock.acquire_processing_lock(
+        CONTEXT_KEY, _now() + timedelta(minutes=5)
+    ) is False
+    assert s3.expires_at() == other_expires_at
+
+
+def test_acquires_when_expired_lock_deleted_during_takeover(s3):
+    """만료 잠금을 확인한 사이 잠금이 삭제되면(IfMatch → NoSuchKey) 새로 생성"""
+    processing_lock.acquire_processing_lock(CONTEXT_KEY, _now() - timedelta(seconds=1))
+    s3.after_get = lambda: s3.delete_object(Bucket="b", Key=LOCK_KEY)
+    new_expires_at = _now() + timedelta(minutes=5)
+
+    assert processing_lock.acquire_processing_lock(CONTEXT_KEY, new_expires_at) is True
+    assert s3.expires_at() == new_expires_at
+
+
+def test_only_one_acquires_after_expired_lock_deleted_during_takeover(s3, monkeypatch):
+    """넘겨받는 중 잠금이 삭제되고 다른 실행이 먼저 새 잠금을 만들면 실패"""
+    processing_lock.acquire_processing_lock(CONTEXT_KEY, _now() - timedelta(seconds=1))
+    s3.after_get = lambda: s3.delete_object(Bucket="b", Key=LOCK_KEY)
+    other_expires_at = _now() + timedelta(minutes=10)
+    original_put = s3.put_object
+
+    def put_object(**kwargs):
+        try:
+            original_put(**kwargs)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "NoSuchKey":
+                # 404 응답 직후 다른 실행이 새 잠금을 생성
+                original_put(
+                    Bucket="b",
+                    Key=LOCK_KEY,
+                    Body=json.dumps(
+                        {"expires_at": other_expires_at.isoformat()}
+                    ).encode(),
+                    ContentType="application/json",
+                )
+            raise
+
+    monkeypatch.setattr(s3, "put_object", put_object)
 
     assert processing_lock.acquire_processing_lock(
         CONTEXT_KEY, _now() + timedelta(minutes=5)

@@ -34,6 +34,10 @@ _PROCESSORS = {
 }
 
 
+class BatchLockedError(RuntimeError):
+    """다른 실행이 같은 배치 컨텍스트를 처리 중이라 처리하지 못함 (Lambda 재시도 대상)"""
+
+
 async def process_completed_batch(
     batch_id: str,
     request_type: BatchRequestType,
@@ -49,6 +53,8 @@ async def process_completed_batch(
 
     lock_expires_at: 처리 잠금 만료 시각 = 이 Lambda 실행의 종료 시각
         (없으면 Lambda 최대 제한시간 기준)
+
+    다른 실행이 처리 중이면 BatchLockedError 발생
     """
     batch = await client.batches.retrieve(batch_id)
     metadata = batch.metadata or {}
@@ -67,20 +73,19 @@ async def process_completed_batch(
     if not context_s3_key:
         raise RuntimeError(f"배치 metadata에 context_s3_key가 없음: {batch_id}")
 
-    # 웹훅이 동시에 중복 수신되면 하나만 처리 (나머지는 처리 중인 실행에 맡기고 종료)
+    # 웹훅이 동시에 중복 수신되면 하나만 처리. 나머지는 정상 종료하지 않고 예외를 내
+    # Lambda 비동기 재시도에 맡김 (잠금을 잡은 실행이 끝내 실패해도 배치가 유실되지 않도록.
+    # 그 실행이 성공했다면 재시도는 이미 처리된 컨텍스트로 보고 건너뜀)
     if lock_expires_at is None:
         lock_expires_at = datetime.now(settings.TIMEZONE) + LAMBDA_MAX_TIMEOUT
     acquired = await asyncio.to_thread(
         acquire_processing_lock, context_s3_key, lock_expires_at
     )
     if not acquired:
-        logger.info(
-            "다른 실행이 처리 중인 %s 배치 컨텍스트, 건너뜀: %s (%s)",
-            request_type,
-            context_s3_key,
-            batch_id,
+        raise BatchLockedError(
+            f"다른 실행이 처리 중인 {request_type} 배치 컨텍스트, 재시도 필요: "
+            f"{context_s3_key} ({batch_id})"
         )
-        return {"skipped": "in_progress", "context_s3_key": context_s3_key}
     try:
         return await _process_batch(batch, request_type, context_s3_key)
     finally:

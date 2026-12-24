@@ -675,7 +675,7 @@ def test_process_completed_batch_routing(env, monkeypatch):
 
 
 def test_concurrent_duplicate_webhooks_process_once(env, monkeypatch):
-    """같은 배치 웹훅이 동시에 두 번 처리되면 하나만 처리하고 나머지는 건너뜀"""
+    """같은 배치 웹훅이 동시에 두 번 처리되면 하나만 처리하고 나머지는 Lambda 재시도로 넘김"""
     calls = []
     started = asyncio.Event()
     release = asyncio.Event()
@@ -695,14 +695,13 @@ def test_concurrent_duplicate_webhooks_process_once(env, monkeypatch):
         first = asyncio.create_task(dispatcher.process_completed_batch("b-text", "text"))
         await started.wait()
         # 첫 실행이 처리 중일 때 들어온 중복 웹훅
-        second = await dispatcher.process_completed_batch("b-text", "text")
+        with pytest.raises(dispatcher.BatchLockedError):
+            await dispatcher.process_completed_batch("b-text", "text")
+        assert env.locks == {TEXT_KEY}  # 잡지 못한 실행이 남의 잠금을 풀지 않음
         release.set()
-        return await first, second
+        return await first
 
-    first, second = asyncio.run(run_both())
-
-    assert first == {"ok": "text"}
-    assert second == {"skipped": "in_progress", "context_s3_key": TEXT_KEY}
+    assert asyncio.run(run_both()) == {"ok": "text"}
     assert calls == [TEXT_KEY]
     assert env.locks == set()  # 처리가 끝나면 잠금 해제
 
