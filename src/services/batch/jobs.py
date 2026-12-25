@@ -159,11 +159,17 @@ async def resubmit_batch(
     - 문서의 batch_id를 새 배치로 바꾸고 resubmit_count, previous_batches 기록
     - 이전 실행이 배치 생성 후 컨텍스트 저장에 실패하고 재시도된 경우,
       새로 만들지 않고 그때 만든 배치를 찾아 문서에 기록 (중복 제출 방지)
+
+    배치 생성 직전에 문서에 pending_resubmit_of(재제출할 배치 id)를 저장하고 완료 후 지움
+    - 표시가 없으면: 이전 실행이 재제출 배치를 만들었을 수 없어 배치 목록 조회 없이 생성
+    - 표시가 있으면: 만들었는지 알 수 없어 배치 목록에서 조회 (조회 실패 시 예외 → 재시도)
     반환값: 새 batch_id
     """
-    batch = await _find_batch(
-        context_s3_key, failed_created_at, resubmit_of=failed_batch_id
-    )
+    batch = None
+    if batch_doc.get("pending_resubmit_of") == failed_batch_id:
+        batch = await _find_batch(
+            context_s3_key, failed_created_at, resubmit_of=failed_batch_id
+        )
     if batch:
         logger.warning(
             "%s 배치 %s의 재제출 배치가 이미 있어 재사용: %s",
@@ -172,6 +178,10 @@ async def resubmit_batch(
             batch.id,
         )
     else:
+        # 생성 후 저장이 실패해 재시도될 때 목록 조회가 필요함을 알 수 있도록 생성 전에 표시
+        # (이 저장이 실패하면 배치를 만들기 전에 예외 전파)
+        batch_doc["pending_resubmit_of"] = failed_batch_id
+        await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
         batch = await _create_batch(
             request_type,
             batch_doc["input_file_id"],
@@ -184,6 +194,7 @@ async def resubmit_batch(
     )
     batch_doc["batch_id"] = batch.id
     batch_doc["resubmit_count"] = batch_doc.get("resubmit_count", 0) + 1
+    batch_doc.pop("pending_resubmit_of", None)
     try:
         await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
     except Exception:

@@ -68,7 +68,7 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
             Enum은 value, 날짜는 ISO 문자열로 저장됨
         결과 처리 단계에서 추가: backend_sent_at, failed(custom_id별 실패 사유), processed_at,
             resubmit_count, previous_batches(재제출 전 배치), abandoned_at(재제출 후에도 실패),
-            backend_error, unsent_competitions(백엔드가 거부해 수동 재전송이 필요한 목록)
+            pending_resubmit_of(재제출 배치 생성 중 표시, 완료되면 삭제), backend_error, unsent_competitions(백엔드가 거부해 수동 재전송이 필요한 목록)
 
     반환값: batch_id, input_file_id, context_s3_key, source_states,
         processed(텍스트 요청 없이 바로 결과 처리한 경우 그 결과, 아니면 None)

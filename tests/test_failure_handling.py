@@ -211,7 +211,8 @@ FAILED_CREATED_AT = 1764370800
 @pytest.fixture
 def resubmit_env(monkeypatch):
     # listed: batches.list가 돌려줄 배치 (최신순), created: 새로 만든 배치 인자
-    env = SimpleNamespace(created=[], listed=[], saved={}, save_error=None)
+    # saved: S3 문서, fail_saves: 실패시킬 저장 순번(1부터)
+    env = SimpleNamespace(created=[], listed=[], saved={}, saves=0, fail_saves=set())
 
     class Batches:
         async def create(self, **kwargs):
@@ -231,9 +232,10 @@ def resubmit_env(monkeypatch):
         pass
 
     def save(key, batch_doc):
-        if env.save_error:
-            raise env.save_error
-        env.saved[key] = dict(batch_doc)
+        env.saves += 1
+        if env.saves in env.fail_saves:
+            raise RuntimeError("s3 down")
+        env.saved[key] = json.loads(json.dumps(batch_doc))
 
     monkeypatch.setattr(batch_jobs, "client", SimpleNamespace(batches=Batches()))
     monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
@@ -269,6 +271,7 @@ def test_resubmit_batch_reuses_input_file_and_records_history(resubmit_env):
     assert saved["batch_id"] == new_id
     assert saved["resubmit_count"] == 1
     assert saved["previous_batches"] == [{"batch_id": "batch-old", "status": "expired"}]
+    assert "pending_resubmit_of" not in saved  # 완료되면 표시를 지움
 
     # 두 번째 재제출은 횟수와 이력을 누적
     _resubmit(batch_doc, failed_batch_id=new_id)
@@ -279,16 +282,18 @@ def test_resubmit_batch_reuses_input_file_and_records_history(resubmit_env):
 
 def test_resubmit_batch_retry_after_save_failure_reuses_created_batch(resubmit_env):
     """배치 생성 후 저장이 실패해 Lambda가 재시도해도 배치를 다시 만들지 않음"""
-    resubmit_env.save_error = RuntimeError("s3 down")
+    # 1번째 저장(생성 전 표시)은 성공, 2번째 저장(새 batch_id 기록)은 실패
+    resubmit_env.fail_saves = {2}
     batch_doc = {"input_file_id": "file-1", "batch_id": "batch-old", "contexts": {}}
 
     with pytest.raises(RuntimeError, match="s3 down"):
         _resubmit(dict(batch_doc))
     assert len(resubmit_env.created) == 1
+    assert resubmit_env.saved["key"]["batch_id"] == "batch-old"
+    assert resubmit_env.saved["key"]["pending_resubmit_of"] == "batch-old"
 
-    # Lambda 재시도: S3에는 이전 문서가 그대로 남아 있음
-    resubmit_env.save_error = None
-    new_id = _resubmit(dict(batch_doc))
+    # Lambda 재시도: dispatcher가 S3 문서(표시가 남은 상태)를 다시 읽어 넘김
+    new_id = _resubmit(dict(resubmit_env.saved["key"]))
 
     assert len(resubmit_env.created) == 1
     assert new_id == "batch-new-1"
@@ -296,6 +301,7 @@ def test_resubmit_batch_retry_after_save_failure_reuses_created_batch(resubmit_e
     assert saved["batch_id"] == new_id
     assert saved["resubmit_count"] == 1
     assert saved["previous_batches"] == [{"batch_id": "batch-old", "status": "failed"}]
+    assert "pending_resubmit_of" not in saved
 
 
 def test_resubmit_batch_ignores_unrelated_batches(resubmit_env):
@@ -319,12 +325,81 @@ def test_resubmit_batch_ignores_unrelated_batches(resubmit_env):
             created_at=FAILED_CREATED_AT - 1,
         ),
     ]
-    batch_doc = {"input_file_id": "file-1", "batch_id": "batch-old", "contexts": {}}
+    # 이전 실행이 생성 전 표시를 남김 → 목록을 조회해야 하는 경우
+    batch_doc = {
+        "input_file_id": "file-1",
+        "batch_id": "batch-old",
+        "pending_resubmit_of": "batch-old",
+        "contexts": {},
+    }
 
     new_id = _resubmit(batch_doc)
 
     assert len(resubmit_env.created) == 1
     assert new_id == "batch-new-1"
+
+
+@pytest.fixture
+def failing_resubmit_list(resubmit_env, monkeypatch):
+    """재제출 시 배치 목록 조회가 실패하도록 만들고 호출 횟수를 기록"""
+    calls = []
+
+    def failing(limit=None):
+        calls.append(limit)
+        raise RuntimeError("openai list down")
+
+    monkeypatch.setattr(batch_jobs.client.batches, "list", failing)
+    return calls
+
+
+def test_first_resubmit_does_not_need_batch_list(resubmit_env, failing_resubmit_list):
+    """생성 전 표시가 없으면 이전에 만든 재제출 배치가 있을 수 없으므로 목록 조회 없이 생성"""
+    batch_doc = {"input_file_id": "file-1", "batch_id": "batch-old", "contexts": {}}
+
+    assert _resubmit(batch_doc) == "batch-new-1"
+    assert failing_resubmit_list == []
+
+
+def test_stale_marker_of_other_batch_does_not_need_batch_list(
+    resubmit_env, failing_resubmit_list
+):
+    """표시가 다른 배치(이전 회차의 재제출) 것이면 이번 재제출과 무관"""
+    batch_doc = {
+        "input_file_id": "file-1",
+        "batch_id": "batch-old",
+        "pending_resubmit_of": "batch-older",
+        "contexts": {},
+    }
+
+    assert _resubmit(batch_doc) == "batch-new-1"
+    assert failing_resubmit_list == []
+
+
+def test_resubmit_lookup_failure_propagates_when_marked(
+    resubmit_env, failing_resubmit_list
+):
+    """표시가 있으면 이전 실행의 생성 여부를 목록으로만 알 수 있음 → 조회 실패 시 생성 전에 예외"""
+    batch_doc = {
+        "input_file_id": "file-1",
+        "batch_id": "batch-old",
+        "pending_resubmit_of": "batch-old",
+        "contexts": {},
+    }
+
+    with pytest.raises(RuntimeError, match="openai list down"):
+        _resubmit(batch_doc)
+    assert failing_resubmit_list == [100]
+    assert resubmit_env.created == []
+
+
+def test_resubmit_marker_save_failure_creates_nothing(resubmit_env):
+    """생성 전 표시 저장이 실패하면 배치를 만들지 않고 예외 (재시도해도 중복 없음)"""
+    resubmit_env.fail_saves = {1}
+    batch_doc = {"input_file_id": "file-1", "batch_id": "batch-old", "contexts": {}}
+
+    with pytest.raises(RuntimeError, match="s3 down"):
+        _resubmit(batch_doc)
+    assert resubmit_env.created == []
 
 
 # ---------- 배치 생성 후 저장 실패 시 재시도 ----------
