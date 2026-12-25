@@ -62,6 +62,7 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
         window_start, window_end: 수집 구간
         source_states: 사이트별 갱신된 수집 상태 (배치 결과 처리 성공 후 저장할 것)
         batch_id, input_file_id: 제출한 배치 정보 (요청이 없으면 None)
+        batch_create_started_at: 배치 생성 직전 시각 (batch_id를 기록하면 삭제, 재시도 시 목록 반영 대기 기준)
         contexts: custom_id별 결과 처리에 필요한 페이지 정보 (source: 사이트 이름)
             (has_text_request가 False면 배치 결과 없이 이미지 추출 단계로 넘겨야 함)
             reference_date: 연도 없는 날짜를 해석하는 기준일(게시일, 없으면 수집일 YYYY-MM-DD)

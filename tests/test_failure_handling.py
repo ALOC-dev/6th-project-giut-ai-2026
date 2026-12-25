@@ -3,7 +3,7 @@
 import asyncio
 import io
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from botocore.exceptions import ClientError
@@ -13,6 +13,18 @@ import requests
 from services import backend_client
 from services.batch import jobs as batch_jobs
 from storage import batch_context, collector_state
+
+
+@pytest.fixture(autouse=True)
+def sleeps(monkeypatch):
+    """배치 목록 반영 대기를 실제로 기다리지 않고 대기 시간(초)만 기록"""
+    calls = []
+
+    async def fake_sleep(seconds):
+        calls.append(seconds)
+
+    monkeypatch.setattr(batch_jobs, "_sleep", fake_sleep)
+    return calls
 
 
 # ---------- 수집 상태 S3 오류 ----------
@@ -235,7 +247,7 @@ def resubmit_env(monkeypatch):
         env.saves += 1
         if env.saves in env.fail_saves:
             raise RuntimeError("s3 down")
-        env.saved[key] = json.loads(json.dumps(batch_doc))
+        env.saved[key] = json.loads(json.dumps(batch_doc, default=str))
 
     monkeypatch.setattr(batch_jobs, "client", SimpleNamespace(batches=Batches()))
     monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
@@ -588,6 +600,99 @@ def test_lookup_failure_propagates_when_previous_batch_is_unknown(
     assert submit_env.uploaded == []
     assert submit_env.created == []
     assert submit_env.store["key"] == _saved_before_create()
+
+
+# ---------- 배치 목록 반영 지연 ----------
+
+
+def _hide_new_batches_until_wait(submit_env, monkeypatch, sleeps):
+    """새로 만든 배치가 목록 반영 대기 전에는 목록에 보이지 않도록 만듦"""
+    hidden = []
+    original_create = batch_jobs.client.batches.create
+
+    async def create(**kwargs):
+        batch = await original_create(**kwargs)
+        submit_env.listed.remove(batch)
+        hidden.append(batch)
+        return batch
+
+    async def wait_then_show(seconds):
+        sleeps.append(seconds)
+        submit_env.listed[:0] = hidden
+
+    monkeypatch.setattr(batch_jobs.client.batches, "create", create)
+    monkeypatch.setattr(batch_jobs, "_sleep", wait_then_show)
+
+
+def test_submit_retry_waits_for_batch_list_visibility(submit_env, monkeypatch, sleeps):
+    """생성 직후 재시도되면 목록에 아직 안 보이는 배치를 기다렸다가 찾음 (중복 생성 방지)"""
+    _hide_new_batches_until_wait(submit_env, monkeypatch, sleeps)
+    submit_env.fail_saves = {2}
+    with pytest.raises(RuntimeError, match="s3 down"):
+        _submit({"uos-0": {"n": "a"}})
+    assert submit_env.store["key"]["batch_create_started_at"]
+
+    batch_id, _ = _submit({"uos-0": {"n": "a"}})
+
+    assert batch_id == "batch-1"
+    assert len(submit_env.created) == 1
+    [waited] = sleeps
+    limit = batch_jobs.BATCH_LIST_VISIBILITY_DELAY.total_seconds()
+    assert limit - 5 < waited <= limit
+    # batch_id를 기록하면 생성 시도 시각은 필요 없으므로 지움
+    assert "batch_create_started_at" not in submit_env.store["key"]
+
+
+def test_submit_does_not_wait_after_visibility_delay(submit_env, sleeps):
+    """생성 시도 후 충분히 지났으면 기다리지 않고 바로 조회"""
+    started_at = datetime.now(timezone.utc) - batch_jobs.BATCH_LIST_VISIBILITY_DELAY
+    submit_env.store["key"] = {
+        **_saved_before_create(),
+        "batch_create_started_at": started_at.isoformat(),
+    }
+
+    batch_id, _ = _submit({"uos-0": {"n": "a"}})
+
+    assert sleeps == []
+    assert batch_id == "batch-1"  # 목록에 없으므로 이전 생성은 실패한 것으로 보고 새로 제출
+
+
+def test_successful_submit_leaves_no_create_marker(submit_env, sleeps):
+    _submit({"uos-0": {"n": "a"}})
+
+    assert submit_env.store["key"]["batch_id"] == "batch-1"
+    assert "batch_create_started_at" not in submit_env.store["key"]
+    assert sleeps == []
+
+
+def test_resubmit_retry_waits_for_batch_list_visibility(resubmit_env, monkeypatch, sleeps):
+    """재제출 직후 재시도돼도 목록에 늦게 반영되는 재제출 배치를 기다렸다가 찾음"""
+    hidden = []
+    original_create = batch_jobs.client.batches.create
+
+    async def create(**kwargs):
+        batch = await original_create(**kwargs)
+        resubmit_env.listed.remove(batch)
+        hidden.append(batch)
+        return batch
+
+    async def wait_then_show(seconds):
+        sleeps.append(seconds)
+        resubmit_env.listed[:0] = hidden
+
+    monkeypatch.setattr(batch_jobs.client.batches, "create", create)
+    monkeypatch.setattr(batch_jobs, "_sleep", wait_then_show)
+    resubmit_env.fail_saves = {2}
+    batch_doc = {"input_file_id": "file-1", "batch_id": "batch-old", "contexts": {}}
+
+    with pytest.raises(RuntimeError, match="s3 down"):
+        _resubmit(batch_doc)
+    new_id = _resubmit(dict(resubmit_env.saved["key"]))
+
+    assert new_id == "batch-new-1"
+    assert len(resubmit_env.created) == 1
+    assert len(sleeps) == 1
+    assert "batch_create_started_at" not in resubmit_env.saved["key"]
 
 
 @pytest.mark.parametrize(
