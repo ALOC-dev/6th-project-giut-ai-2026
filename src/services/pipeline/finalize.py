@@ -131,7 +131,7 @@ def report_failures(kind: str, context_s3_key: str, failed: dict[str, str]) -> N
         )
 
 
-async def post_once(context_s3_key: str, document: dict, competitions: list[dict]) -> bool:
+async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dict]) -> bool:
     """백엔드 전송 후 문서에 backend_sent_at 기록 (이후 단계 실패로 재처리될 때 중복 전송 방지)
 
     - 요청 내용 문제인 4xx(400, 422 등): 웹훅 재전송으로 반복 실패하지 않도록 예외를 전파하지 않고
@@ -140,7 +140,7 @@ async def post_once(context_s3_key: str, document: dict, competitions: list[dict
     (상태 코드 분류는 backend_client의 재시도 정책 참고)
     반환값: 백엔드에 전송했는지(이미 전송한 경우 포함)
     """
-    if document.get("backend_sent_at"):
+    if batch_doc.get("backend_sent_at"):
         logger.info("이미 백엔드로 전송된 컨텍스트, 전송 생략: %s", context_s3_key)
         return True
     if competitions:
@@ -156,20 +156,20 @@ async def post_once(context_s3_key: str, document: dict, competitions: list[dict
                 exc.response.status_code,
                 context_s3_key,
             )
-            document["backend_error"] = {
+            batch_doc["backend_error"] = {
                 "status_code": exc.response.status_code,
                 "body": exc.response.text[:2000],
                 "at": datetime.now(settings.TIMEZONE),
             }
-            document["unsent_competitions"] = competitions
-            await asyncio.to_thread(save_batch_context, context_s3_key, document)
+            batch_doc["unsent_competitions"] = competitions
+            await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
             return False
-    document["backend_sent_at"] = datetime.now(settings.TIMEZONE)
-    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    batch_doc["backend_sent_at"] = datetime.now(settings.TIMEZONE)
+    await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
     return True
 
 
-async def mark_processed(context_s3_key: str, document: dict) -> None:
+async def mark_processed(context_s3_key: str, batch_doc: dict) -> None:
     """웹훅 중복 수신 시 다시 처리하지 않도록 컨텍스트 문서에 처리 완료 시각 기록"""
-    document["processed_at"] = datetime.now(settings.TIMEZONE)
-    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    batch_doc["processed_at"] = datetime.now(settings.TIMEZONE)
+    await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)

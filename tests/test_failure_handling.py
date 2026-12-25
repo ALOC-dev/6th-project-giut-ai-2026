@@ -175,12 +175,12 @@ def test_submit_batch_deletes_input_file_when_create_fails(monkeypatch):
         batch_jobs, "save_batch_context", lambda k, d: saved.__setitem__(k, dict(d))
     )
 
-    document = {"window_start": None, "window_end": None, "contexts": {}}
+    batch_doc = {"window_start": None, "window_end": None, "contexts": {}}
     with pytest.raises(RuntimeError, match="openai down"):
-        asyncio.run(batch_jobs.submit_batch("text", [{"a": 1}], "key", document))
+        asyncio.run(batch_jobs.submit_batch("text", [{"a": 1}], "key", batch_doc))
 
     assert deleted == ["file-1"]
-    assert "batch_id" not in document
+    assert "batch_id" not in batch_doc
 
 
 # ---------- 완료되지 못한 배치 재제출 ----------
@@ -211,10 +211,10 @@ def resubmit_env(monkeypatch):
     async def ensure(request_type):
         pass
 
-    def save(key, document):
+    def save(key, batch_doc):
         if env.save_error:
             raise env.save_error
-        env.saved[key] = dict(document)
+        env.saved[key] = dict(batch_doc)
 
     monkeypatch.setattr(batch_jobs, "client", SimpleNamespace(batches=Batches()))
     monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
@@ -222,16 +222,16 @@ def resubmit_env(monkeypatch):
     return env
 
 
-def _resubmit(document, failed_batch_id="batch-old", status="failed", key="key"):
+def _resubmit(batch_doc, failed_batch_id="batch-old", status="failed", key="key"):
     return asyncio.run(
         batch_jobs.resubmit_batch(
-            "text", key, document, failed_batch_id, status, FAILED_CREATED_AT
+            "text", key, batch_doc, failed_batch_id, status, FAILED_CREATED_AT
         )
     )
 
 
 def test_resubmit_batch_reuses_input_file_and_records_history(resubmit_env):
-    document = {
+    batch_doc = {
         "window_start": "2026-11-29T00:00:00+09:00",
         "window_end": "2026-11-29T12:00:00+09:00",
         "input_file_id": "file-1",
@@ -239,7 +239,7 @@ def test_resubmit_batch_reuses_input_file_and_records_history(resubmit_env):
         "contexts": {},
     }
 
-    new_id = _resubmit(document, status="expired")
+    new_id = _resubmit(batch_doc, status="expired")
 
     created = resubmit_env.created[0]
     assert created["input_file_id"] == "file-1"
@@ -252,7 +252,7 @@ def test_resubmit_batch_reuses_input_file_and_records_history(resubmit_env):
     assert saved["previous_batches"] == [{"batch_id": "batch-old", "status": "expired"}]
 
     # 두 번째 재제출은 횟수와 이력을 누적
-    _resubmit(document, failed_batch_id=new_id)
+    _resubmit(batch_doc, failed_batch_id=new_id)
     assert len(resubmit_env.created) == 2
     assert resubmit_env.saved["key"]["resubmit_count"] == 2
     assert len(resubmit_env.saved["key"]["previous_batches"]) == 2
@@ -261,15 +261,15 @@ def test_resubmit_batch_reuses_input_file_and_records_history(resubmit_env):
 def test_resubmit_batch_retry_after_save_failure_reuses_created_batch(resubmit_env):
     """배치 생성 후 저장이 실패해 Lambda가 재시도해도 배치를 다시 만들지 않음"""
     resubmit_env.save_error = RuntimeError("s3 down")
-    document = {"input_file_id": "file-1", "batch_id": "batch-old", "contexts": {}}
+    batch_doc = {"input_file_id": "file-1", "batch_id": "batch-old", "contexts": {}}
 
     with pytest.raises(RuntimeError, match="s3 down"):
-        _resubmit(dict(document))
+        _resubmit(dict(batch_doc))
     assert len(resubmit_env.created) == 1
 
     # Lambda 재시도: S3에는 이전 문서가 그대로 남아 있음
     resubmit_env.save_error = None
-    new_id = _resubmit(dict(document))
+    new_id = _resubmit(dict(batch_doc))
 
     assert len(resubmit_env.created) == 1
     assert new_id == "batch-new-1"
@@ -300,9 +300,9 @@ def test_resubmit_batch_ignores_unrelated_batches(resubmit_env):
             created_at=FAILED_CREATED_AT - 1,
         ),
     ]
-    document = {"input_file_id": "file-1", "batch_id": "batch-old", "contexts": {}}
+    batch_doc = {"input_file_id": "file-1", "batch_id": "batch-old", "contexts": {}}
 
-    new_id = _resubmit(document)
+    new_id = _resubmit(batch_doc)
 
     assert len(resubmit_env.created) == 1
     assert new_id == "batch-new-1"
@@ -343,11 +343,11 @@ def submit_env(monkeypatch):
     async def ensure(request_type):
         pass
 
-    def save(key, document):
+    def save(key, batch_doc):
         env.saves += 1
         if env.saves in env.fail_saves:
             raise RuntimeError("s3 down")
-        env.store[key] = json.loads(json.dumps(document, default=str))
+        env.store[key] = json.loads(json.dumps(batch_doc, default=str))
 
     def load(key):
         return json.loads(json.dumps(env.store[key]))
@@ -361,18 +361,18 @@ def submit_env(monkeypatch):
     return env
 
 
-def _submit(contexts, key="key"):
-    document = {
+def _submit(page_contexts, key="key"):
+    batch_doc = {
         "window_start": "2026-11-29T00:00:00+09:00",
         "window_end": WINDOW_END,
         "batch_id": None,
         "input_file_id": None,
-        "contexts": contexts,
+        "contexts": page_contexts,
     }
     batch_id = asyncio.run(
-        batch_jobs.submit_batch("text", [{"custom_id": c} for c in contexts], key, document)
+        batch_jobs.submit_batch("text", [{"custom_id": c} for c in page_contexts], key, batch_doc)
     )
-    return batch_id, document
+    return batch_id, batch_doc
 
 
 def test_submit_batch_retry_after_save_failure_reuses_created_batch(submit_env):
@@ -383,7 +383,7 @@ def test_submit_batch_retry_after_save_failure_reuses_created_batch(submit_env):
     assert submit_env.store["key"]["batch_id"] is None
 
     # 재시도: 그 사이 새 글이 수집돼 custom_id 대응이 달라짐
-    batch_id, document = _submit({"uos-0": {"n": "new"}, "uos-1": {"n": "a"}})
+    batch_id, batch_doc = _submit({"uos-0": {"n": "new"}, "uos-1": {"n": "a"}})
 
     assert len(submit_env.created) == 1
     assert len(submit_env.uploaded) == 1  # 입력 파일도 다시 올리지 않음
@@ -391,7 +391,7 @@ def test_submit_batch_retry_after_save_failure_reuses_created_batch(submit_env):
     # 배치 입력과 맞는 처음 문서를 유지하고 batch_id만 기록
     assert submit_env.store["key"]["batch_id"] == "batch-1"
     assert submit_env.store["key"]["contexts"] == {"uos-0": {"n": "a"}}
-    assert document["contexts"] == {"uos-0": {"n": "a"}}
+    assert batch_doc["contexts"] == {"uos-0": {"n": "a"}}
 
 
 def test_submit_batch_reuse_keeps_document_progress(submit_env):
@@ -400,7 +400,7 @@ def test_submit_batch_reuse_keeps_document_progress(submit_env):
     submit_env.store["key"]["batch_id"] = "batch-resubmitted"
     submit_env.store["key"]["processed_at"] = "2026-11-29T13:00:00+09:00"
 
-    batch_id, document = _submit({"uos-0": {"n": "a"}})
+    batch_id, batch_doc = _submit({"uos-0": {"n": "a"}})
 
     assert batch_id == "batch-resubmitted"
     assert submit_env.store["key"]["processed_at"]

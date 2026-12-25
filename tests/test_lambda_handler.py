@@ -81,8 +81,8 @@ def processed(monkeypatch):
     """웹훅이 비동기 처리로 넘긴 (batch_id, request_type) 목록"""
     calls = []
 
-    def fake_enqueue(context, batch_id, request_type, event_id):
-        assert context is CONTEXT and event_id == "evt_1"
+    def fake_enqueue(lambda_context, batch_id, request_type, event_id):
+        assert lambda_context is CONTEXT and event_id == "evt_1"
         calls.append((batch_id, request_type))
 
     monkeypatch.setattr(openai_client, "client", AsyncOpenAI(api_key="test"))
@@ -160,7 +160,7 @@ def test_webhook_ignores_non_batch_event(processed):
 
 
 def test_webhook_enqueue_error_returns_500(processed, monkeypatch):
-    def boom(context, batch_id, request_type, event_id):
+    def boom(lambda_context, batch_id, request_type, event_id):
         raise RuntimeError("lambda invoke failed")
 
     monkeypatch.setattr(webhook, "enqueue_batch_task", boom)
@@ -264,12 +264,12 @@ def test_batch_task_event_runs_processing(monkeypatch):
     monkeypatch.setattr(main, "flush_logs", lambda: None)
     event = {"task": "process_batch", "batch_id": "batch_1", "request_type": "text"}
     # 실제 Lambda 컨텍스트처럼 남은 실행 시간을 알려 줌 (5분)
-    context = SimpleNamespace(
+    lambda_context = SimpleNamespace(
         invoked_function_arn=FUNCTION_ARN, get_remaining_time_in_millis=lambda: 300_000
     )
 
     before = datetime.now(settings.TIMEZONE)
-    assert main.lambda_handler(event, context) == {"sent": 1}
+    assert main.lambda_handler(event, lambda_context) == {"sent": 1}
     after = datetime.now(settings.TIMEZONE)
 
     [(batch_id, request_type, lock_expires_at)] = calls

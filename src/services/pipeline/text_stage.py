@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 
 def merge_text_batch_results(
-    contexts: dict[str, dict],
+    page_contexts: dict[str, dict],
     batch_output: str | Iterable[dict],
     failed: dict[str, str] | None = None,
 ) -> tuple[list[dict], dict[str, dict], list[dict]]:
@@ -48,12 +48,12 @@ def merge_text_batch_results(
 
     반환값: (바로 전송할 공모전 목록, custom_id별 이미지 추출 대기 컨텍스트, 이미지 배치 요청 줄)
     """
-    responses = index_by_custom_id(batch_output, contexts)
+    responses = index_by_custom_id(batch_output, page_contexts)
 
     competitions = []
     image_contexts = {}
     image_lines = []
-    for custom_id, context in contexts.items():
+    for custom_id, context in page_contexts.items():
         source_url = context.get("source_url")
         try:
             if context.get("has_text_request"):
@@ -117,59 +117,59 @@ async def process_text_batch_results(
     반환값: total(페이지 수), sent(전송 건수), image_requests(이미지 배치 요청 수),
         image_batch_id, image_context_s3_key, context_s3_key
     """
-    document = await asyncio.to_thread(load_batch_context, context_s3_key)
-    if document.get("processed_at"):
+    batch_doc = await asyncio.to_thread(load_batch_context, context_s3_key)
+    if batch_doc.get("processed_at"):
         logger.info("이미 처리된 텍스트 배치 컨텍스트: %s", context_s3_key)
         return {"skipped": "already_processed", "context_s3_key": context_s3_key}
-    contexts = document.get("contexts", {})
+    page_contexts = batch_doc.get("contexts", {})
 
     failed: dict[str, str] = {}
     competitions, image_contexts, image_lines = merge_text_batch_results(
-        contexts, batch_output, failed
+        page_contexts, batch_output, failed
     )
 
-    image_batch_id = document.get("image_batch_id")
-    image_context_s3_key = document.get("image_context_s3_key")
+    image_batch_id = batch_doc.get("image_batch_id")
+    image_context_s3_key = batch_doc.get("image_context_s3_key")
     if image_lines and image_batch_id is None:
         image_batch_id, image_context_s3_key = await submit_image_batch(
-            document, context_s3_key, image_contexts, image_lines
+            batch_doc, context_s3_key, image_contexts, image_lines
         )
         # 이후 단계 실패로 재처리될 때 이미지 배치를 다시 제출하지 않도록 기록
-        document["image_batch_id"] = image_batch_id
-        document["image_context_s3_key"] = image_context_s3_key
-        await asyncio.to_thread(save_batch_context, context_s3_key, document)
+        batch_doc["image_batch_id"] = image_batch_id
+        batch_doc["image_context_s3_key"] = image_context_s3_key
+        await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
 
-    sent = await post_once(context_s3_key, document, competitions)
+    sent = await post_once(context_s3_key, batch_doc, competitions)
     if competitions and sent:
         logger.info(
             "백엔드 전송 완료: %d건 (페이지 %d건, 이미지 추출 대기 %d건)",
             len(competitions),
-            len(contexts),
+            len(page_contexts),
             len(image_lines),
         )
     elif not competitions:
         logger.info(
             "백엔드로 바로 전송할 공모전이 없음 (페이지 %d건, 이미지 추출 대기 %d건)",
-            len(contexts),
+            len(page_contexts),
             len(image_lines),
         )
 
-    source_states = document.get("source_states")
+    source_states = batch_doc.get("source_states")
     if source_states:
         await asyncio.to_thread(save_collector_state, source_states)
-    document["failed"] = failed
-    await mark_processed(context_s3_key, document)
+    batch_doc["failed"] = failed
+    await mark_processed(context_s3_key, batch_doc)
     report_failures("텍스트", context_s3_key, failed)
     # 처리 완료 표시 후 기록해야 재처리 시 중복 기록되지 않음
     log_batch_usage(
-        batch_output, contexts, "text", document.get("batch_id"), batch_created_at
+        batch_output, page_contexts, "text", batch_doc.get("batch_id"), batch_created_at
     )
 
     return {
-        "total": len(contexts),
+        "total": len(page_contexts),
         "sent": len(competitions) if sent else 0,
         "failed": len(failed),
-        "backend_error": (document.get("backend_error") or {}).get("status_code"),
+        "backend_error": (batch_doc.get("backend_error") or {}).get("status_code"),
         "image_requests": len(image_lines),
         "image_batch_id": image_batch_id,
         "image_context_s3_key": image_context_s3_key,

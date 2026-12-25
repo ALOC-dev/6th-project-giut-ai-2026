@@ -37,9 +37,9 @@ def is_batch_task_event(event: dict) -> bool:
     return event.get("task") == BATCH_TASK
 
 
-def _function_name(context) -> str:
+def _function_name(lambda_context) -> str:
     """호출 중인 함수 ARN(별칭·버전 포함) 우선, 없으면 런타임 환경변수의 함수 이름"""
-    name = getattr(context, "invoked_function_arn", None) or os.environ.get(
+    name = getattr(lambda_context, "invoked_function_arn", None) or os.environ.get(
         "AWS_LAMBDA_FUNCTION_NAME"
     )
     if not name:
@@ -48,7 +48,7 @@ def _function_name(context) -> str:
 
 
 def enqueue_batch_task(
-    context, batch_id: str, request_type: BatchRequestType, event_id: str | None
+    lambda_context, batch_id: str, request_type: BatchRequestType, event_id: str | None
 ) -> None:
     """배치 결과 처리를 비동기 Lambda 호출로 넘김 (실패 시 예외 전파 → 웹훅 500 → OpenAI 재전송)"""
     payload = {
@@ -58,7 +58,7 @@ def enqueue_batch_task(
         "webhook_event_id": event_id,
     }
     response = _lambda_client.invoke(
-        FunctionName=_function_name(context),
+        FunctionName=_function_name(lambda_context),
         InvocationType="Event",
         Payload=json.dumps(payload).encode("utf-8"),
     )
@@ -68,18 +68,18 @@ def enqueue_batch_task(
     logger.info("%s 배치 처리 요청: %s (웹훅 %s)", request_type, batch_id, event_id)
 
 
-def _invocation_deadline(context) -> datetime | None:
+def _invocation_deadline(lambda_context) -> datetime | None:
     """이 Lambda 실행이 제한시간으로 강제 종료되는 시각 (컨텍스트가 없으면 None)"""
-    get_remaining = getattr(context, "get_remaining_time_in_millis", None)
+    get_remaining = getattr(lambda_context, "get_remaining_time_in_millis", None)
     if get_remaining is None:
         return None
     return datetime.now(settings.TIMEZONE) + timedelta(milliseconds=get_remaining())
 
 
-async def run_batch_task(event: dict, context=None) -> dict | None:
+async def run_batch_task(event: dict, lambda_context=None) -> dict | None:
     """비동기 호출된 배치 결과 처리 실행 (예외는 그대로 전파해 Lambda 재시도에 맡김)
 
-    context: Lambda 컨텍스트 (실행 종료 시각을 처리 잠금 만료 시각으로 사용)
+    lambda_context: Lambda 컨텍스트 (실행 종료 시각을 처리 잠금 만료 시각으로 사용)
     """
     batch_id = event.get("batch_id")
     request_type = event.get("request_type")
@@ -92,5 +92,5 @@ async def run_batch_task(event: dict, context=None) -> dict | None:
         event.get("webhook_event_id"),
     )
     return await process_completed_batch(
-        batch_id, request_type, lock_expires_at=_invocation_deadline(context)
+        batch_id, request_type, lock_expires_at=_invocation_deadline(lambda_context)
     )

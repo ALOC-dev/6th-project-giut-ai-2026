@@ -70,10 +70,10 @@ def match_route(path: str) -> BatchRequestType | None:
     return None
 
 
-async def handle_webhook(event: dict, context=None) -> dict:
+async def handle_webhook(event: dict, lambda_context=None) -> dict:
     """API Gateway 이벤트를 처리해 프록시 응답(dict) 반환
 
-    context: Lambda 컨텍스트 (비동기 호출할 자기 자신의 함수 ARN 확인용)
+    lambda_context: Lambda 컨텍스트 (비동기 호출할 자기 자신의 함수 ARN 확인용)
     """
     path = _path(event)
     request_type = match_route(path)
@@ -102,7 +102,7 @@ async def handle_webhook(event: dict, context=None) -> dict:
 
     batch_id = webhook_event.data.id
     try:
-        enqueue_batch_task(context, batch_id, request_type, webhook_event.id)
+        enqueue_batch_task(lambda_context, batch_id, request_type, webhook_event.id)
     except Exception:
         logger.exception("%s 배치 처리 요청 실패: %s", request_type, batch_id)
         return _response(

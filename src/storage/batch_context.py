@@ -33,11 +33,11 @@ def base64_retry_context_key(image_context_key: str) -> str:
     return image_context_key.removesuffix(".json") + "_b64.json"
 
 
-def save_batch_context(key: str, document: dict) -> None:
+def save_batch_context(key: str, batch_doc: dict) -> None:
     _s3.put_object(
         Bucket=settings.BATCH_CONTEXT_S3_BUCKET,
         Key=key,
-        Body=json.dumps(document, ensure_ascii=False, default=_json_default).encode(
+        Body=json.dumps(batch_doc, ensure_ascii=False, default=_json_default).encode(
             "utf-8"
         ),
         ContentType="application/json; charset=utf-8",

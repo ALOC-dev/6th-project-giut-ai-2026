@@ -45,7 +45,7 @@ def _deserialize_image_fields(fields: dict) -> dict:
 
 
 def merge_image_batch_results(
-    contexts: dict[str, dict],
+    page_contexts: dict[str, dict],
     batch_output: str | Iterable[dict],
     failed: dict[str, str] | None = None,
 ) -> list[dict]:
@@ -54,10 +54,10 @@ def merge_image_batch_results(
     - 이미지 추출이 실패해도 텍스트 단계 필드만으로 전송
     - 이미지로 새로 채운 값에 대해 필터링 다시 적용
     """
-    responses = index_by_custom_id(batch_output, contexts)
+    responses = index_by_custom_id(batch_output, page_contexts)
 
     competitions = []
-    for custom_id, context in contexts.items():
+    for custom_id, context in page_contexts.items():
         source_url = context.get("source_url")
         try:
             fields = _deserialize_image_fields(context["fields"])
@@ -101,7 +101,7 @@ def merge_image_batch_results(
 
 
 async def _retry_image_fetch_failures(
-    context_s3_key: str, document: dict, contexts: dict[str, dict], outputs: list[dict]
+    context_s3_key: str, batch_doc: dict, page_contexts: dict[str, dict], outputs: list[dict]
 ) -> set[str]:
     """이미지 로드 오류인 페이지를 base64 이미지로 다시 만들어 재시도 배치로 제출
 
@@ -109,15 +109,15 @@ async def _retry_image_fetch_failures(
     - 이전 처리에서 이미 제출했으면(이후 단계 실패로 재처리) 다시 제출하지 않음
     반환값: 재시도 배치로 넘겨 이번 전송에서 제외할 custom_id
     """
-    if document.get("base64_retry"):
+    if batch_doc.get("base64_retry"):
         return set()
-    if document.get("base64_batch_id"):
-        return set(document.get("base64_custom_ids", []))
+    if batch_doc.get("base64_batch_id"):
+        return set(batch_doc.get("base64_custom_ids", []))
 
     fetch_failed = {
-        line["custom_id"]: contexts[line["custom_id"]]
+        line["custom_id"]: page_contexts[line["custom_id"]]
         for line in outputs
-        if line.get("custom_id") in contexts and is_image_fetch_error(line)
+        if line.get("custom_id") in page_contexts and is_image_fetch_error(line)
     }
     if not fetch_failed:
         return set()
@@ -131,13 +131,13 @@ async def _retry_image_fetch_failures(
     if not retry_lines:
         return set()
     batch_id, retry_context_key = await submit_base64_image_batch(
-        document, context_s3_key, retry_contexts, retry_lines
+        batch_doc, context_s3_key, retry_contexts, retry_lines
     )
     # 이후 단계 실패로 재처리될 때 다시 제출하지 않도록 기록
-    document["base64_batch_id"] = batch_id
-    document["base64_context_s3_key"] = retry_context_key
-    document["base64_custom_ids"] = list(retry_contexts)
-    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    batch_doc["base64_batch_id"] = batch_id
+    batch_doc["base64_context_s3_key"] = retry_context_key
+    batch_doc["base64_custom_ids"] = list(retry_contexts)
+    await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
     return set(retry_contexts)
 
 
@@ -158,45 +158,45 @@ async def process_image_batch_results(
     반환값: total(이미지 요청 페이지 수), sent(전송 건수), failed, backend_error,
         base64_retry_requests(base64로 재시도한 페이지 수), base64_batch_id, context_s3_key
     """
-    document = await asyncio.to_thread(load_batch_context, context_s3_key)
-    if document.get("processed_at"):
+    batch_doc = await asyncio.to_thread(load_batch_context, context_s3_key)
+    if batch_doc.get("processed_at"):
         logger.info("이미 처리된 이미지 배치 컨텍스트: %s", context_s3_key)
         return {"skipped": "already_processed", "context_s3_key": context_s3_key}
-    contexts = document.get("contexts", {})
+    page_contexts = batch_doc.get("contexts", {})
     outputs = list(iter_output_lines(batch_output))
 
     # 이미지를 가져오지 못한 페이지는 base64 재시도 배치로 넘기고 이번 전송에서 제외
     retry_ids = await _retry_image_fetch_failures(
-        context_s3_key, document, contexts, outputs
+        context_s3_key, batch_doc, page_contexts, outputs
     )
-    merge_contexts = {k: v for k, v in contexts.items() if k not in retry_ids}
+    merge_contexts = {k: v for k, v in page_contexts.items() if k not in retry_ids}
     merge_outputs = [line for line in outputs if line.get("custom_id") not in retry_ids]
 
     failed: dict[str, str] = {}
     competitions = merge_image_batch_results(merge_contexts, merge_outputs, failed)
 
-    sent = await post_once(context_s3_key, document, competitions)
+    sent = await post_once(context_s3_key, batch_doc, competitions)
     if competitions and sent:
         logger.info(
             "이미지 단계 백엔드 전송 완료: %d건 (페이지 %d건)",
             len(competitions),
-            len(contexts),
+            len(page_contexts),
         )
     elif not competitions:
-        logger.info("이미지 단계에서 전송할 공모전이 없음 (페이지 %d건)", len(contexts))
-    document["failed"] = failed
-    await mark_processed(context_s3_key, document)
+        logger.info("이미지 단계에서 전송할 공모전이 없음 (페이지 %d건)", len(page_contexts))
+    batch_doc["failed"] = failed
+    await mark_processed(context_s3_key, batch_doc)
     report_failures("이미지", context_s3_key, failed)
     log_batch_usage(
-        outputs, contexts, "image", document.get("batch_id"), batch_created_at
+        outputs, page_contexts, "image", batch_doc.get("batch_id"), batch_created_at
     )
 
     return {
-        "total": len(contexts),
+        "total": len(page_contexts),
         "sent": len(competitions) if sent else 0,
         "failed": len(failed),
-        "backend_error": (document.get("backend_error") or {}).get("status_code"),
+        "backend_error": (batch_doc.get("backend_error") or {}).get("status_code"),
         "base64_retry_requests": len(retry_ids),
-        "base64_batch_id": document.get("base64_batch_id"),
+        "base64_batch_id": batch_doc.get("base64_batch_id"),
         "context_s3_key": context_s3_key,
     }

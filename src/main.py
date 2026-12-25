@@ -44,7 +44,7 @@ def _scheduled_time(event: dict) -> datetime:
     return run_at.astimezone(settings.TIMEZONE)
 
 
-def lambda_handler(event: dict, context) -> dict:
+def lambda_handler(event: dict, lambda_context) -> dict:
     try:
         if _is_schedule_event(event):
             run_at = _scheduled_time(event)
@@ -52,10 +52,10 @@ def lambda_handler(event: dict, context) -> dict:
             return _loop.run_until_complete(run_scheduled_collection(run_at))
 
         if is_api_gateway_event(event):
-            return _loop.run_until_complete(handle_webhook(event, context))
+            return _loop.run_until_complete(handle_webhook(event, lambda_context))
 
         if is_batch_task_event(event):
-            return _loop.run_until_complete(run_batch_task(event, context))
+            return _loop.run_until_complete(run_batch_task(event, lambda_context))
 
         raise ValueError(f"처리할 수 없는 이벤트: {event}")
     finally:
