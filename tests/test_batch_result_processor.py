@@ -153,6 +153,11 @@ class FakeEnv:
             monkeypatch.setattr(module, "save_batch_context", self.save)
         for module in (text_stage, image_stage, dispatcher):
             monkeypatch.setattr(module, "load_batch_context", self.load)
+        monkeypatch.setattr(
+            batch_jobs,
+            "load_batch_context_if_exists",
+            lambda key: self.load(key) if key in self.store else None,
+        )
         # 처리 잠금 (잠금 동작 자체는 test_processing_lock.py에서 검증)
         self.locks: set[str] = set()
         self.lock_history: list[str] = []

@@ -4,11 +4,12 @@
 - 결과 처리에 필요한 페이지 정보는 custom_id별로 S3 컨텍스트 문서에 저장
 - S3 키는 배치 metadata의 context_s3_key에 기록
 - 배치 생성 후 컨텍스트 저장이 실패해 재시도되면 같은 배치를 다시 만들지 않도록,
-  생성 전에 같은 context_s3_key로 이미 만든 배치가 있는지 조회 (_find_batch)
+  생성 전에 저장된 문서와 같은 context_s3_key로 이미 만든 배치가 있는지 확인
+  (배치 목록 조회(_find_batch)는 문서만으로 판단할 수 없을 때만 사용)
 """
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import time
@@ -20,7 +21,7 @@ from services.batch.request_lines import BATCH_ENDPOINT
 from storage.batch_context import (
     base64_retry_context_key,
     image_batch_context_key,
-    load_batch_context,
+    load_batch_context_if_exists,
     save_batch_context,
 )
 
@@ -29,6 +30,11 @@ logger = logging.getLogger(__name__)
 BATCH_COMPLETION_WINDOW = "24h"
 # 컨텍스트 문서에 수집 구간이 없을 때 기존 배치를 조회할 범위
 _DEFAULT_LOOKUP_WINDOW = timedelta(hours=24)
+# 만든 직후의 배치는 배치 목록에 바로 보이지 않을 수 있으므로, 배치 생성을 시도한 지
+# 이 시간이 지난 뒤에 조회한 목록만 "이전 실행이 만든 배치 없음"의 근거로 사용
+BATCH_LIST_VISIBILITY_DELAY = timedelta(seconds=60)
+# 대기 함수 (테스트에서 실제로 기다리지 않도록 교체)
+_sleep = asyncio.sleep
 
 
 def _iso(value: datetime | str | None) -> str:
@@ -90,32 +96,79 @@ async def _find_batch(
     return None
 
 
+def _aware_datetime(value: datetime | str | None) -> datetime | None:
+    """문서에 저장된 시각(datetime 또는 ISO 문자열)을 시간대 있는 datetime으로 (아니면 None)"""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if isinstance(value, datetime) and value.utcoffset() is not None:
+        return value
+    return None
+
+
 def _lookup_start(batch_doc: dict) -> int:
     """기존 배치 조회 시작 시각(unix 초): 수집 구간 끝 이후에 만든 배치만 같은 구간의 배치"""
-    window_end = batch_doc.get("window_end")
-    if isinstance(window_end, str):
-        try:
-            window_end = datetime.fromisoformat(window_end)
-        except ValueError:
-            window_end = None
-    if isinstance(window_end, datetime) and window_end.utcoffset() is not None:
+    window_end = _aware_datetime(batch_doc.get("window_end"))
+    if window_end is not None:
         return int(window_end.timestamp())
     return int(time.time() - _DEFAULT_LOOKUP_WINDOW.total_seconds())
 
 
+def _mark_create_started(batch_doc: dict) -> None:
+    """배치 생성 직전 시각 기록 (생성 전 저장에 포함되어, 재시도 시 목록 반영 대기 기준이 됨)"""
+    batch_doc["batch_create_started_at"] = datetime.now(timezone.utc)
+
+
+async def _wait_for_batch_list(batch_doc: dict) -> None:
+    """이전 실행이 배치 생성을 시도한 지 BATCH_LIST_VISIBILITY_DELAY가 지나지 않았으면 남은 시간 대기
+
+    재시도가 바로 이어지면 이전 실행이 방금 만든 배치가 목록에 아직 없어 중복 생성할 수 있음
+    (Lambda 비동기 재시도는 보통 1분 이상 뒤에 실행되므로 대부분 기다리지 않음)
+    """
+    started_at = _aware_datetime(batch_doc.get("batch_create_started_at"))
+    if started_at is None:
+        return
+    remaining = (
+        started_at + BATCH_LIST_VISIBILITY_DELAY - datetime.now(timezone.utc)
+    ).total_seconds()
+    if remaining > 0:
+        logger.info("배치 생성 직후라 목록에 반영되길 기다린 뒤 조회: %.1f초", remaining)
+        await _sleep(remaining)
+
+
+async def _previous_batch_id(context_s3_key: str, saved: dict) -> str | None:
+    """이전 실행이 저장된 문서(saved)로 만든 배치 id (만들지 못했으면 None)
+
+    - 문서에 batch_id가 있으면 그 배치 (재제출됐으면 재제출 배치)
+    - 없으면 배치 생성 직후 저장에 실패했거나 생성 자체가 실패한 경우라 배치 목록에서 조회
+      (이 조회가 실패하면 중복 제출 여부를 판단할 수 없으므로 예외 전파 → 재시도)
+    """
+    if saved.get("batch_id"):
+        return saved["batch_id"]
+    await _wait_for_batch_list(saved)
+    batch = await _find_batch(context_s3_key, _lookup_start(saved))
+    return batch.id if batch else None
+
+
 async def _adopt_existing_batch(
-    request_type: BatchRequestType, batch, context_s3_key: str, batch_doc: dict
+    request_type: BatchRequestType,
+    batch_id: str,
+    context_s3_key: str,
+    batch_doc: dict,
+    saved: dict,
 ) -> str:
     """이전 실행에서 만든 배치를 이어서 사용
 
-    배치 입력과 맞는 것은 배치 생성 전에 저장한 S3 문서이므로
+    배치 입력과 맞는 것은 배치 생성 전에 저장한 S3 문서(saved)이므로
     (재수집한 batch_doc은 custom_id 대응이 달라졌을 수 있음) S3 문서에 batch_id만 기록하고
     호출 측 batch_doc도 S3 문서 내용으로 교체
     반환값: 문서에 기록된 batch_id (재제출됐으면 재제출 배치)
     """
-    saved = await asyncio.to_thread(load_batch_context, context_s3_key)
     if saved.get("batch_id") is None:
-        saved["batch_id"] = batch.id
+        saved["batch_id"] = batch_id
+        saved.pop("batch_create_started_at", None)
         await asyncio.to_thread(save_batch_context, context_s3_key, saved)
     logger.warning(
         "%s 배치가 이미 있어 다시 제출하지 않음: %s (context=%s)",
@@ -142,11 +195,18 @@ async def resubmit_batch(
     - 문서의 batch_id를 새 배치로 바꾸고 resubmit_count, previous_batches 기록
     - 이전 실행이 배치 생성 후 컨텍스트 저장에 실패하고 재시도된 경우,
       새로 만들지 않고 그때 만든 배치를 찾아 문서에 기록 (중복 제출 방지)
+
+    배치 생성 직전에 문서에 pending_resubmit_of(재제출할 배치 id)를 저장하고 완료 후 지움
+    - 표시가 없으면: 이전 실행이 재제출 배치를 만들었을 수 없어 배치 목록 조회 없이 생성
+    - 표시가 있으면: 만들었는지 알 수 없어 배치 목록에서 조회 (조회 실패 시 예외 → 재시도)
     반환값: 새 batch_id
     """
-    batch = await _find_batch(
-        context_s3_key, failed_created_at, resubmit_of=failed_batch_id
-    )
+    batch = None
+    if batch_doc.get("pending_resubmit_of") == failed_batch_id:
+        await _wait_for_batch_list(batch_doc)
+        batch = await _find_batch(
+            context_s3_key, failed_created_at, resubmit_of=failed_batch_id
+        )
     if batch:
         logger.warning(
             "%s 배치 %s의 재제출 배치가 이미 있어 재사용: %s",
@@ -155,6 +215,11 @@ async def resubmit_batch(
             batch.id,
         )
     else:
+        # 생성 후 저장이 실패해 재시도될 때 목록 조회가 필요함을 알 수 있도록 생성 전에 표시
+        # (이 저장이 실패하면 배치를 만들기 전에 예외 전파)
+        batch_doc["pending_resubmit_of"] = failed_batch_id
+        _mark_create_started(batch_doc)
+        await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
         batch = await _create_batch(
             request_type,
             batch_doc["input_file_id"],
@@ -167,6 +232,8 @@ async def resubmit_batch(
     )
     batch_doc["batch_id"] = batch.id
     batch_doc["resubmit_count"] = batch_doc.get("resubmit_count", 0) + 1
+    batch_doc.pop("pending_resubmit_of", None)
+    batch_doc.pop("batch_create_started_at", None)
     try:
         await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
     except Exception:
@@ -199,13 +266,20 @@ async def submit_batch(
     batch_doc: window_start, window_end, contexts를 포함한 컨텍스트 문서 (input_file_id, batch_id 기록됨)
     이 문서로 이미 만든 배치가 있으면(이전 실행이 생성 후 저장에 실패하고 재시도된 경우)
     새로 제출하지 않고 그 배치를 사용 (_adopt_existing_batch)
+
+    이전 실행의 배치 생성은 반드시 S3 문서 저장 뒤에 일어나므로
+    - S3 문서가 없으면: 만든 배치가 있을 수 없어 배치 목록 조회 없이 바로 제출
+    - S3 문서에 batch_id가 있으면: 그 배치를 사용
+    - S3 문서에 batch_id가 없으면: 배치 목록에서 조회 (이 경우만 목록 조회 실패 시 예외)
     반환값: batch_id
     """
-    existing = await _find_batch(context_s3_key, _lookup_start(batch_doc))
-    if existing:
-        return await _adopt_existing_batch(
-            request_type, existing, context_s3_key, batch_doc
-        )
+    saved = await asyncio.to_thread(load_batch_context_if_exists, context_s3_key)
+    if saved is not None:
+        previous_batch_id = await _previous_batch_id(context_s3_key, saved)
+        if previous_batch_id:
+            return await _adopt_existing_batch(
+                request_type, previous_batch_id, context_s3_key, batch_doc, saved
+            )
 
     jsonl = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
     input_file = await client.files.create(
@@ -213,6 +287,7 @@ async def submit_batch(
         purpose="batch",
     )
     batch_doc["input_file_id"] = input_file.id
+    _mark_create_started(batch_doc)
     try:
         # 배치 완료 전에 결과 처리 단계가 컨텍스트를 읽을 수 있도록 배치 생성 전에 먼저 저장
         await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
@@ -228,6 +303,7 @@ async def submit_batch(
         raise
 
     batch_doc["batch_id"] = batch.id
+    batch_doc.pop("batch_create_started_at", None)
     try:
         await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
     except Exception:
@@ -261,7 +337,7 @@ async def submit_image_batch(
         window_start, window_end: 수집 구간 (텍스트 배치와 동일)
         text_context_key: 짝이 되는 텍스트 배치 컨텍스트 키
         batch_id, input_file_id: 제출한 이미지 배치 정보
-        page_contexts: custom_id별
+        contexts: custom_id별
             fields: 텍스트 단계까지 합쳐진 CompetitionBatchRequest 필드
             keys: 이미지에서 추출을 요청한 비어 있는 필드
             reference_date: 연도 없는 날짜를 해석하는 기준일 (텍스트 단계와 같은 값)

@@ -4,6 +4,8 @@ from datetime import date, datetime
 from enum import Enum
 import json
 
+from botocore.exceptions import ClientError
+
 from config.settings import settings
 from storage.s3 import s3_client as _s3
 
@@ -48,3 +50,13 @@ def load_batch_context(key: str) -> dict:
     """저장된 컨텍스트 로드 (Enum·날짜는 문자열 상태 그대로 반환)"""
     response = _s3.get_object(Bucket=settings.BATCH_CONTEXT_S3_BUCKET, Key=key)
     return json.loads(response["Body"].read().decode("utf-8"))
+
+
+def load_batch_context_if_exists(key: str) -> dict | None:
+    """저장된 컨텍스트 로드, 객체가 없으면(NoSuchKey) None (그 외 S3 오류는 예외 전파)"""
+    try:
+        return load_batch_context(key)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "NoSuchKey":
+            return None
+        raise

@@ -62,13 +62,14 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
         window_start, window_end: 수집 구간
         source_states: 사이트별 갱신된 수집 상태 (배치 결과 처리 성공 후 저장할 것)
         batch_id, input_file_id: 제출한 배치 정보 (요청이 없으면 None)
-        page_contexts: custom_id별 결과 처리에 필요한 페이지 정보 (source: 사이트 이름)
+        batch_create_started_at: 배치 생성 직전 시각 (batch_id를 기록하면 삭제, 재시도 시 목록 반영 대기 기준)
+        contexts: custom_id별 결과 처리에 필요한 페이지 정보 (source: 사이트 이름)
             (has_text_request가 False면 배치 결과 없이 이미지 추출 단계로 넘겨야 함)
             reference_date: 연도 없는 날짜를 해석하는 기준일(게시일, 없으면 수집일 YYYY-MM-DD)
             Enum은 value, 날짜는 ISO 문자열로 저장됨
         결과 처리 단계에서 추가: backend_sent_at, failed(custom_id별 실패 사유), processed_at,
             resubmit_count, previous_batches(재제출 전 배치), abandoned_at(재제출 후에도 실패),
-            backend_error, unsent_competitions(백엔드가 거부해 수동 재전송이 필요한 목록)
+            pending_resubmit_of(재제출 배치 생성 중 표시, 완료되면 삭제), backend_error, unsent_competitions(백엔드가 거부해 수동 재전송이 필요한 목록)
 
     반환값: batch_id, input_file_id, context_s3_key, source_states,
         processed(텍스트 요청 없이 바로 결과 처리한 경우 그 결과, 아니면 None)
