@@ -17,7 +17,7 @@ import boto3
 from botocore.config import Config
 
 from common.types import BatchRequestType
-from config.settings import settings
+from config.settings import PIPELINE_REQUIRED_SETTINGS, settings
 from llm.batch_webhooks import BATCH_WEBHOOK_PATHS
 from services.pipeline.dispatcher import process_completed_batch
 
@@ -85,6 +85,8 @@ async def run_batch_task(event: dict, lambda_context=None) -> dict | None:
     request_type = event.get("request_type")
     if not batch_id or request_type not in BATCH_WEBHOOK_PATHS:
         raise ValueError(f"잘못된 배치 처리 이벤트: {event}")
+    # 설정 누락은 처리 도중(백엔드 전송 등)이 아니라 시작 전에 원인이 드러나도록 먼저 검사
+    settings.require(*PIPELINE_REQUIRED_SETTINGS)
     logger.info(
         "%s 배치 처리 시작: %s (웹훅 %s)",
         request_type,

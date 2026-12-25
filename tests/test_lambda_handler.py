@@ -11,7 +11,11 @@ from openai import AsyncOpenAI
 import pytest
 
 from api import batch_task, webhook
-from config.settings import settings
+from config.settings import (
+    PIPELINE_REQUIRED_SETTINGS,
+    MissingSettingsError,
+    settings,
+)
 from llm import openai_client
 import main
 
@@ -308,3 +312,66 @@ def test_batch_task_errors_propagate_for_lambda_retry(monkeypatch):
         main.lambda_handler(
             {"task": "process_batch", "batch_id": "b", "request_type": "pdf"}, CONTEXT
         )
+
+
+# ---------- 필수 환경변수 누락 ----------
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_settings_require_lists_all_missing_names(monkeypatch, value):
+    monkeypatch.setattr(settings, "COMPETITIONS_API_URL", value)
+    monkeypatch.setattr(settings, "X_AI_API_KEY", None)
+
+    with pytest.raises(
+        MissingSettingsError, match="COMPETITIONS_API_URL, X_AI_API_KEY$"
+    ):
+        settings.require(*PIPELINE_REQUIRED_SETTINGS)
+
+
+def test_schedule_event_fails_before_collecting_without_settings(monkeypatch):
+    """배치를 제출한 뒤 결과 처리에서 실패하지 않도록 수집 전에 중단"""
+    runs = []
+
+    async def fake_submit(run_at):
+        runs.append(run_at)
+
+    monkeypatch.setattr(main, "run_scheduled_collection", fake_submit)
+    monkeypatch.setattr(main, "flush_logs", lambda: None)
+    monkeypatch.setattr(settings, "BATCH_CONTEXT_S3_BUCKET", None)
+
+    with pytest.raises(MissingSettingsError, match="BATCH_CONTEXT_S3_BUCKET"):
+        main.lambda_handler({"scheduled_time": "2026-11-30T03:00:00Z"}, CONTEXT)
+    assert runs == []
+
+
+def test_batch_task_fails_before_processing_without_settings(monkeypatch):
+    """예외 전파 → Lambda 비동기 재시도 (설정을 고치면 재시도에서 처리됨)"""
+    calls = []
+
+    async def fake_process(batch_id, request_type, lock_expires_at):
+        calls.append(batch_id)
+
+    monkeypatch.setattr(batch_task, "process_completed_batch", fake_process)
+    monkeypatch.setattr(main, "flush_logs", lambda: None)
+    monkeypatch.setattr(settings, "X_AI_API_KEY", "")
+
+    with pytest.raises(MissingSettingsError, match="X_AI_API_KEY"):
+        main.lambda_handler(
+            {"task": "process_batch", "batch_id": "b", "request_type": "text"}, CONTEXT
+        )
+    assert calls == []
+
+
+def test_webhook_returns_500_without_settings(processed, monkeypatch):
+    """처리를 넘기지 않고 500 → 설정을 고친 뒤 OpenAI 웹훅 재전송으로 처리"""
+    monkeypatch.setattr(settings, "COMPETITIONS_API_URL", None)
+    body = batch_body()
+
+    response = main.lambda_handler(
+        http_v2_event("/webhook/openai/text", body, signed_headers(body, TEXT_SECRET)),
+        CONTEXT,
+    )
+
+    assert response["statusCode"] == 500
+    assert json.loads(response["body"])["error"] == "settings not configured"
+    assert processed == []

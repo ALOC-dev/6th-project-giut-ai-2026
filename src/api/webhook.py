@@ -15,7 +15,11 @@ from typing import Any
 from openai import InvalidWebhookSignatureError
 
 from common.types import BatchRequestType
-from config.settings import settings
+from config.settings import (
+    PIPELINE_REQUIRED_SETTINGS,
+    MissingSettingsError,
+    settings,
+)
 from api.batch_task import enqueue_batch_task
 from llm import openai_client
 from llm.batch_webhooks import BATCH_WEBHOOK_PATHS
@@ -101,6 +105,13 @@ async def handle_webhook(event: dict, lambda_context=None) -> dict:
         return _response(200, {"ignored": webhook_event.type})
 
     batch_id = webhook_event.data.id
+    try:
+        # 결과 처리(비동기 호출)에 필요한 설정이 없으면 넘기지 않고 500 → 설정 후 OpenAI 재전송으로 처리
+        # (넘긴 뒤 실패하면 Lambda 재시도 2회 후 DLQ로 빠져 수동 재처리가 필요함)
+        settings.require(*PIPELINE_REQUIRED_SETTINGS)
+    except MissingSettingsError as exc:
+        logger.error("%s 배치 처리 불가: %s (%s)", request_type, exc, batch_id)
+        return _response(500, {"error": "settings not configured", "batch_id": batch_id})
     try:
         enqueue_batch_task(lambda_context, batch_id, request_type, webhook_event.id)
     except Exception:
