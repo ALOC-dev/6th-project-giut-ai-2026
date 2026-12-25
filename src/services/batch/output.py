@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from common.types import BatchRequestType
 from config.settings import settings
-from llm.dto import ExtractedFields
+from llm.schema import ExtractedFields
 from storage.log_store import write_gpt_usage_log
 
 logger = logging.getLogger(__name__)
@@ -57,13 +57,13 @@ def iter_output_lines(batch_output: str | Iterable[dict]) -> Iterable[dict]:
 
 
 def index_by_custom_id(
-    batch_output: str | Iterable[dict], contexts: dict[str, dict]
+    batch_output: str | Iterable[dict], page_contexts: dict[str, dict]
 ) -> dict[str, dict]:
     """컨텍스트에 있는 custom_id의 응답 줄만 custom_id별로 모음"""
     responses = {}
     for line in iter_output_lines(batch_output):
         custom_id = line.get("custom_id")
-        if custom_id not in contexts:
+        if custom_id not in page_contexts:
             logger.warning("컨텍스트에 없는 custom_id 응답 무시: %s", custom_id)
             continue
         responses[custom_id] = line
@@ -100,7 +100,7 @@ def parse_response_line(line: dict, keys: list[str]) -> dict:
     content = message.get("content")
     if not content:
         raise BatchResponseError("응답 본문 형식 오류: content 없음")
-    model = ExtractedFields.select_fields(keys)
+    model = ExtractedFields.subset_model(keys)
     try:
         return model.model_validate_json(content).to_dict()
     except ValidationError as exc:
@@ -136,7 +136,7 @@ def _from_timestamp(value: int | None) -> datetime | None:
 
 def log_batch_usage(
     batch_output: str | Iterable[dict],
-    contexts: dict[str, dict],
+    page_contexts: dict[str, dict],
     request_type: BatchRequestType,
     batch_id: str | None,
     batch_created_at: int | None = None,
@@ -155,7 +155,7 @@ def log_batch_usage(
             error_type = _line_error_type(line)
             write_gpt_usage_log(
                 CompletionUsage.model_validate(usage) if usage else None,
-                source_url=(contexts.get(custom_id) or {}).get("source_url"),
+                source_url=(page_contexts.get(custom_id) or {}).get("source_url"),
                 request_type=request_type,
                 model=body.get("model") or settings.OPENAI_MODEL,
                 started_at=started_at,

@@ -203,8 +203,8 @@ def test_run_scheduled_collection_skips_failed_source(monkeypatch, fake_env):
     # 실패한 사이트와 상태가 없는 사이트는 갱신하지 않음
     assert result["source_states"] == {"ok": {"cursor": 2}}
 
-    document = fake_env.saved[result["context_s3_key"]]
-    assert document["contexts"] == {
+    batch_doc = fake_env.saved[result["context_s3_key"]]
+    assert batch_doc["contexts"] == {
         "ok-0": {
             "source_url": "https://a",
             "keys": ["summary"],
@@ -275,8 +275,8 @@ def test_run_scheduled_collection_sends_reference_date(monkeypatch, fake_env):
 
     result = asyncio.run(collection.run_scheduled_collection(RUN_AT))
 
-    document = fake_env.saved[result["context_s3_key"]]
-    assert document["contexts"]["posted-0"]["reference_date"] == "2026-11-20"
+    batch_doc = fake_env.saved[result["context_s3_key"]]
+    assert batch_doc["contexts"]["posted-0"]["reference_date"] == "2026-11-20"
     (line,) = fake_env.lines
     developer, user = line["body"]["messages"]
     # 기준일은 user 메시지 첫 줄에 넣고 developer 프롬프트는 요청마다 같게 유지

@@ -39,5 +39,31 @@ class Settings:
 
     TIMEZONE = ZoneInfo("Asia/Seoul")
 
+    def require(self, *names: str) -> None:
+        """필수 환경변수 중 비어 있는 것이 있으면 누락된 이름을 모두 담아 MissingSettingsError
+
+        import 시점에는 검사하지 않음 (테스트·빌드 스크립트는 일부 값만 두고 모듈을 import함)
+        → 이벤트 처리를 시작할 때 그 처리에 필요한 값만 검사
+        """
+        missing = [name for name in names if not (getattr(self, name) or "").strip()]
+        if missing:
+            raise MissingSettingsError(
+                "필수 환경변수가 설정되지 않음: " + ", ".join(missing)
+            )
+
+
+class MissingSettingsError(RuntimeError):
+    """처리에 필요한 환경변수가 설정되지 않았을 때 발생"""
+
+
+# 배치 제출부터 결과 처리·백엔드 전송까지 거치는 처리(정기 수집, 배치 결과 처리)의 필수 환경변수
+# 정기 수집도 텍스트 요청이 없으면 바로 결과 처리·백엔드 전송까지 하므로 같은 값이 필요
+# (캐시 키, LAMBDA_API_GATEWAY_URL, 로그 버킷은 없어도 동작하는 선택값)
+PIPELINE_REQUIRED_SETTINGS = (
+    "OPENAI_API_KEY",
+    "BATCH_CONTEXT_S3_BUCKET",
+    "COMPETITIONS_API_URL",
+    "X_AI_API_KEY",
+)
 
 settings = Settings()

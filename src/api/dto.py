@@ -3,7 +3,7 @@ from typing import Annotated, Optional
 from pydantic import BaseModel, ConfigDict, PlainSerializer
 from pydantic.alias_generators import to_camel
 
-from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
+from common.types import ActivityKind, Category, TargetParticipants
 
 EnumName = PlainSerializer(lambda e: e.name, return_type=str)
 
@@ -25,14 +25,14 @@ class UrlItem(CamelModel):
 class CompetitionBatchRequest(CamelModel):
     title: Optional[str] = None
     host_organization: Optional[str] = None
-    target_participants: Optional[Annotated[TargetParticipantsEnum, EnumName]] = None
+    target_participants: Optional[Annotated[TargetParticipants, EnumName]] = None
     is_for_enrolled_only: Optional[bool] = None
     application_start_at: Optional[date] = None
     application_end_at: Optional[date] = None
     total_prize_amount: Optional[int] = None
     prize_info: Optional[str] = None
-    activity_kind: Optional[Annotated[ActivityKindEnum, EnumName]] = None
-    category: Optional[list[Annotated[CategoryEnum, EnumName]]] = None
+    activity_kind: Optional[Annotated[ActivityKind, EnumName]] = None
+    category: Optional[list[Annotated[Category, EnumName]]] = None
     is_team: Optional[bool] = None
     summary: Optional[str] = None
     images: Optional[list[str]] = None

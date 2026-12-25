@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
+from common.types import ActivityKind, Category, TargetParticipants
 from config.settings import settings
 from llm import batch_webhooks
 from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
@@ -176,9 +176,9 @@ class FakeEnv:
             lambda usage, **kwargs: self.usage_logs.append({"usage": usage, **kwargs}),
         )
 
-    def save(self, key, document):
+    def save(self, key, batch_doc):
         # 실제 S3 저장과 같은 JSON 직렬화를 거쳐 Enum·날짜가 문자열이 되도록 함
-        self.store[key] = json.loads(json.dumps(document, default=_json_default))
+        self.store[key] = json.loads(json.dumps(batch_doc, default=_json_default))
 
     def load(self, key):
         return json.loads(json.dumps(self.store[key]))
@@ -259,9 +259,9 @@ def test_parse_response_line_refusal():
 
 def test_parse_response_line_converts_types():
     fields = batch_output.parse_response_line(ok_line("a", FULL), UOS_KEYS)
-    assert fields["target_participants"] is TargetParticipantsEnum.UNIV_ONLY
-    assert fields["activity_kind"] is ActivityKindEnum.CONTEST
-    assert fields["category"] == [CategoryEnum.IT_DEVELOP]
+    assert fields["target_participants"] is TargetParticipants.UNIV_ONLY
+    assert fields["activity_kind"] is ActivityKind.CONTEST
+    assert fields["category"] == [Category.IT_DEVELOP]
     assert fields["application_end_at"] == date(2099, 1, 10)
 
 
@@ -269,7 +269,7 @@ def test_parse_response_line_converts_types():
 
 
 def test_merge_text_batch_results_routes_each_page():
-    contexts = {
+    page_contexts = {
         "uos-0": uos_context("바로전송", images=["a.png"]),
         "uos-1": uos_context("이미지대기", images=["b.png"]),
         "uos-2": uos_context("이미지없음"),
@@ -296,18 +296,18 @@ def test_merge_text_batch_results_routes_each_page():
     )
 
     competitions, image_contexts, image_lines = text_stage.merge_text_batch_results(
-        contexts, output
+        page_contexts, output
     )
 
     by_title = {c["title"]: c for c in competitions}
     assert set(by_title) == {"바로전송", "이미지없음", "전부 파서 추출"}
     # 응답 키가 context에 추가됨
-    assert contexts["uos-0"]["host_organization"] == "서울시립대"
+    assert page_contexts["uos-0"]["host_organization"] == "서울시립대"
     # 이미지가 없으면 빈 필드가 있어도 바로 전송, 카테고리는 기타로 지정
     assert by_title["이미지없음"]["is_team"] is None
-    assert by_title["이미지없음"]["category"] == [CategoryEnum.ETC]
+    assert by_title["이미지없음"]["category"] == [Category.ETC]
     # S3에 문자열로 저장된 prefilled가 Enum·날짜로 변환됨
-    assert by_title["전부 파서 추출"]["activity_kind"] is ActivityKindEnum.CONTEST
+    assert by_title["전부 파서 추출"]["activity_kind"] is ActivityKind.CONTEST
     assert by_title["전부 파서 추출"]["application_end_at"] == date(2099, 1, 10)
     # 빈 대표 이미지 링크는 제외
     assert by_title["전부 파서 추출"]["images"] == ["detail.png"]
@@ -350,7 +350,7 @@ def test_warn_suspicious_dates(caplog, start, end, reference_date, expected):
 
 
 def test_text_stage_warns_suspicious_dates(caplog):
-    contexts = {
+    page_contexts = {
         "uos-0": {**uos_context("마감연도오류"), "reference_date": "2026-12-20"},
         "uos-1": {**uos_context("시작연도오류"), "reference_date": "2026-12-20"},
     }
@@ -368,7 +368,7 @@ def test_text_stage_warns_suspicious_dates(caplog):
     )
 
     with caplog.at_level("WARNING", logger=finalize.__name__):
-        competitions, _, _ = text_stage.merge_text_batch_results(contexts, output)
+        competitions, _, _ = text_stage.merge_text_batch_results(page_contexts, output)
 
     # 값은 그대로 두고 경고만 남김 (마감일 오류는 기존대로 마감 지난 활동으로 필터링)
     assert [c["title"] for c in competitions] == ["시작연도오류"]
@@ -389,7 +389,7 @@ def test_text_stage_warns_suspicious_dates(caplog):
     ],
 )
 def test_image_stage_warns_only_for_image_filled_dates(caplog, keys, warned):
-    contexts = {
+    page_contexts = {
         "uos-1": {
             "source": "uos",
             "source_url": "https://www.uos.ac.kr/1",
@@ -408,7 +408,7 @@ def test_image_stage_warns_only_for_image_filled_dates(caplog, keys, warned):
     output = jsonl([ok_line("uos-1", empty(keys))])
 
     with caplog.at_level("WARNING", logger=finalize.__name__):
-        competitions = image_stage.merge_image_batch_results(contexts, output)
+        competitions = image_stage.merge_image_batch_results(page_contexts, output)
 
     assert len(competitions) == 1
     warnings = [r for r in caplog.records if "시작일" in r.getMessage()]
@@ -416,7 +416,7 @@ def test_image_stage_warns_only_for_image_filled_dates(caplog, keys, warned):
 
 
 def test_image_request_line_uses_image_prompt_and_missing_keys():
-    contexts = {
+    page_contexts = {
         "uos-1": uos_context("시립대", images=["b.png"]),
         "contest_korea-1": {
             "source": "contest_korea",
@@ -434,7 +434,7 @@ def test_image_request_line_uses_image_prompt_and_missing_keys():
             ok_line("contest_korea-1", {"summary": "요약"}),
         ]
     )
-    _, image_contexts, image_lines = text_stage.merge_text_batch_results(contexts, output)
+    _, image_contexts, image_lines = text_stage.merge_text_batch_results(page_contexts, output)
     lines = {line["custom_id"]: line for line in image_lines}
 
     uos_body = lines["uos-1"]["body"]
@@ -458,12 +458,12 @@ def test_image_request_line_uses_image_prompt_and_missing_keys():
 
 def test_image_request_line_keeps_reference_date():
     """텍스트 단계의 기준일을 이미지 컨텍스트와 이미지 요청에도 그대로 전달"""
-    contexts = {
+    page_contexts = {
         "uos-1": {**uos_context("시립대", images=["b.png"]), "reference_date": "2026-12-20"}
     }
     output = jsonl([ok_line("uos-1", {**FULL, "summary": None})])
 
-    _, image_contexts, image_lines = text_stage.merge_text_batch_results(contexts, output)
+    _, image_contexts, image_lines = text_stage.merge_text_batch_results(page_contexts, output)
 
     assert image_contexts["uos-1"]["reference_date"] == "2026-12-20"
     user_content = image_lines[0]["body"]["messages"][1]["content"]
@@ -476,7 +476,7 @@ def test_image_request_line_keeps_reference_date():
 # ---------- 텍스트 배치 처리 전체 흐름 ----------
 
 
-def _text_document(contexts: dict) -> dict:
+def _text_batch_doc(page_contexts: dict) -> dict:
     return {
         "window_start": "2026-11-29T00:00:00+09:00",
         "window_end": "2026-11-29T12:00:00+09:00",
@@ -485,12 +485,12 @@ def _text_document(contexts: dict) -> dict:
         },
         "batch_id": "batch-text",
         "input_file_id": "file-text",
-        "contexts": contexts,
+        "contexts": page_contexts,
     }
 
 
 def test_process_text_batch_results_submits_image_batch_and_posts(env):
-    env.store[TEXT_KEY] = _text_document(
+    env.store[TEXT_KEY] = _text_batch_doc(
         {
             "uos-0": uos_context("바로전송"),
             "uos-1": uos_context("이미지대기", ["b.png"]),
@@ -512,15 +512,15 @@ def test_process_text_batch_results_submits_image_batch_and_posts(env):
     assert metadata["request_type"] == "image"
     assert metadata["context_s3_key"] == IMAGE_KEY
 
-    image_document = env.store[IMAGE_KEY]
-    assert image_document["batch_id"] == result["image_batch_id"]
-    assert image_document["text_context_key"] == TEXT_KEY
-    assert image_document["contexts"]["uos-1"]["keys"] == ["is_team"]
+    image_batch_doc = env.store[IMAGE_KEY]
+    assert image_batch_doc["batch_id"] == result["image_batch_id"]
+    assert image_batch_doc["text_context_key"] == TEXT_KEY
+    assert image_batch_doc["contexts"]["uos-1"]["keys"] == ["is_team"]
     assert env.store[TEXT_KEY]["processed_at"]
 
 
 def test_process_text_batch_results_is_idempotent(env):
-    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
+    env.store[TEXT_KEY] = _text_batch_doc({"uos-0": uos_context("바로전송")})
     output = jsonl([ok_line("uos-0", FULL)])
 
     asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
@@ -531,7 +531,7 @@ def test_process_text_batch_results_is_idempotent(env):
 
 
 def test_retry_after_post_failure_does_not_resubmit_image_batch(env):
-    env.store[TEXT_KEY] = _text_document(
+    env.store[TEXT_KEY] = _text_batch_doc(
         {
             "uos-0": uos_context("바로전송"),
             "uos-1": uos_context("이미지대기", ["b.png"]),
@@ -558,8 +558,8 @@ def test_retry_after_post_failure_does_not_resubmit_image_batch(env):
 # ---------- 이미지 배치 처리 ----------
 
 
-def _prepare_image_document(env) -> None:
-    env.store[TEXT_KEY] = _text_document(
+def _prepare_image_batch_doc(env) -> None:
+    env.store[TEXT_KEY] = _text_batch_doc(
         {
             "uos-1": uos_context("이미지로채움", ["b.png"]),
             "uos-2": uos_context("이미지실패", ["c.png"]),
@@ -577,7 +577,7 @@ def _prepare_image_document(env) -> None:
 
 
 def test_process_image_batch_results(env):
-    _prepare_image_document(env)
+    _prepare_image_batch_doc(env)
     keys_of = lambda cid: env.store[IMAGE_KEY]["contexts"][cid]["keys"]
     output = jsonl(
         [
@@ -610,9 +610,9 @@ def test_process_image_batch_results(env):
     assert set(by_title) == {"이미지로채움", "이미지실패"}
 
     filled = by_title["이미지로채움"]
-    assert filled["activity_kind"] is ActivityKindEnum.HACKATHON
+    assert filled["activity_kind"] is ActivityKind.HACKATHON
     assert filled["application_end_at"] == date(2099, 3, 1)
-    assert filled["category"] == [CategoryEnum.DESIGN]
+    assert filled["category"] == [Category.DESIGN]
     # 이미지 응답의 null이 텍스트 단계 값을 덮어쓰지 않음
     assert filled["is_team"] is True
     assert filled["summary"] == "요약1"
@@ -620,7 +620,7 @@ def test_process_image_batch_results(env):
 
     fallback = by_title["이미지실패"]
     assert fallback["application_end_at"] is None
-    assert fallback["category"] == [CategoryEnum.ETC]
+    assert fallback["category"] == [Category.ETC]
 
     again = asyncio.run(image_stage.process_image_batch_results(output, IMAGE_KEY))
     assert again["skipped"] == "already_processed"
@@ -762,7 +762,7 @@ def test_iter_output_lines_skips_corrupt_lines():
 
 
 def test_corrupt_output_line_fails_only_that_page(env):
-    env.store[TEXT_KEY] = _text_document(
+    env.store[TEXT_KEY] = _text_batch_doc(
         {"uos-0": uos_context("정상"), "uos-1": uos_context("깨진줄")}
     )
     output = jsonl([ok_line("uos-0", FULL)]) + "\n" + '{"custom_id": "uos-1", "resp'
@@ -776,7 +776,7 @@ def test_corrupt_output_line_fails_only_that_page(env):
 
 def test_malformed_output_lines_fail_only_their_pages(env):
     """JSON 객체지만 배치 출력 구조가 아닌 줄도 해당 페이지만 실패로 기록"""
-    env.store[TEXT_KEY] = _text_document(
+    env.store[TEXT_KEY] = _text_batch_doc(
         {
             "uos-0": uos_context("정상"),
             "uos-1": uos_context("response없음"),
@@ -802,7 +802,7 @@ def test_malformed_output_lines_fail_only_their_pages(env):
 
 
 def test_retry_after_state_save_failure_does_not_repost(env, monkeypatch):
-    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
+    env.store[TEXT_KEY] = _text_batch_doc({"uos-0": uos_context("바로전송")})
     output = jsonl([ok_line("uos-0", FULL)])
 
     def failing_save(states):
@@ -829,13 +829,13 @@ def test_retry_after_sent_marker_save_failure_reposts(env, monkeypatch):
     의도된 동작: 백엔드가 source_url 유니크 제약으로 중복을 건너뛰고 나머지만 201로 저장하므로
     다시 보내도 중복 등록되지 않음 (전송 누락보다 재전송이 안전)
     """
-    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
+    env.store[TEXT_KEY] = _text_batch_doc({"uos-0": uos_context("바로전송")})
     output = jsonl([ok_line("uos-0", FULL)])
 
-    def failing_save(key, document):
-        if document.get("backend_sent_at"):
+    def failing_save(key, batch_doc):
+        if batch_doc.get("backend_sent_at"):
             raise RuntimeError("s3 down")
-        env.save(key, document)
+        env.save(key, batch_doc)
 
     monkeypatch.setattr(finalize, "save_batch_context", failing_save)
     with pytest.raises(RuntimeError, match="s3 down"):
@@ -854,7 +854,7 @@ def test_retry_after_sent_marker_save_failure_reposts(env, monkeypatch):
 
 
 def test_unfinished_text_batch_is_resubmitted_once(env):
-    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("a")})
+    env.store[TEXT_KEY] = _text_batch_doc({"uos-0": uos_context("a")})
     meta = {"request_type": "text", "context_s3_key": TEXT_KEY}
     # expired: 일부 결과가 있어도 버리고 전체 재요청
     env.add_batch("batch-text", meta, jsonl([ok_line("uos-0", FULL)]), "expired")
@@ -869,10 +869,10 @@ def test_unfinished_text_batch_is_resubmitted_once(env):
     assert created["input_file_id"] == "file-text"  # 같은 입력 파일 재사용
     assert created["metadata"]["context_s3_key"] == TEXT_KEY
     assert created["metadata"]["request_type"] == "text"
-    document = env.store[TEXT_KEY]
-    assert document["batch_id"] == new_batch_id
-    assert document["resubmit_count"] == 1
-    assert document["previous_batches"] == [
+    batch_doc = env.store[TEXT_KEY]
+    assert batch_doc["batch_id"] == new_batch_id
+    assert batch_doc["resubmit_count"] == 1
+    assert batch_doc["previous_batches"] == [
         {"batch_id": "batch-text", "status": "expired"}
     ]
     assert [log["batch_id"] for log in env.usage_logs] == ["batch-text"]
@@ -892,7 +892,7 @@ def test_unfinished_text_batch_is_resubmitted_once(env):
 
 @pytest.mark.parametrize("status", ["failed", "expired", "cancelled"])
 def test_unfinished_image_batch_resubmits_then_falls_back(env, status):
-    _prepare_image_document(env)
+    _prepare_image_batch_doc(env)
     meta = {"request_type": "image", "context_s3_key": IMAGE_KEY}
     first_batch_id = env.store[IMAGE_KEY]["batch_id"]
     input_file_id = env.store[IMAGE_KEY]["input_file_id"]
@@ -935,7 +935,7 @@ def _http_error(status_code: int) -> requests.HTTPError:
 
 
 def test_permanent_backend_rejection_stops_webhook_retry(env):
-    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("거부됨")})
+    env.store[TEXT_KEY] = _text_batch_doc({"uos-0": uos_context("거부됨")})
     env.post_error = _http_error(422)
 
     # 예외를 전파하지 않음 → 웹훅 200 → OpenAI 재전송 중단
@@ -944,17 +944,17 @@ def test_permanent_backend_rejection_stops_webhook_retry(env):
     )
 
     assert result["sent"] == 0 and result["backend_error"] == 422
-    document = env.store[TEXT_KEY]
-    assert document["backend_error"]["status_code"] == 422
-    assert [c["title"] for c in document["unsent_competitions"]] == ["거부됨"]
-    assert "backend_sent_at" not in document
-    assert document["processed_at"]
-    assert env.state_saves == [document["source_states"]]
+    batch_doc = env.store[TEXT_KEY]
+    assert batch_doc["backend_error"]["status_code"] == 422
+    assert [c["title"] for c in batch_doc["unsent_competitions"]] == ["거부됨"]
+    assert "backend_sent_at" not in batch_doc
+    assert batch_doc["processed_at"]
+    assert env.state_saves == [batch_doc["source_states"]]
 
 
 @pytest.mark.parametrize("status_code", [401, 403, 429, 500])
 def test_retryable_backend_errors_propagate(env, status_code):
-    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("재시도")})
+    env.store[TEXT_KEY] = _text_batch_doc({"uos-0": uos_context("재시도")})
     env.post_error = _http_error(status_code)
 
     with pytest.raises(requests.HTTPError):
@@ -1087,7 +1087,7 @@ def _image_output(env) -> str:
 
 
 def test_image_fetch_failure_is_retried_with_base64(env, base64_images):
-    _prepare_image_document(env)
+    _prepare_image_batch_doc(env)
     batches_before = len(env.created_batches)
 
     result = asyncio.run(
@@ -1110,10 +1110,10 @@ def test_image_fetch_failure_is_retried_with_base64(env, base64_images):
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,c.png"}}
     ]
 
-    retry_document = env.store[B64_KEY]
-    assert retry_document["base64_retry"] is True
-    assert retry_document["image_context_key"] == IMAGE_KEY
-    assert list(retry_document["contexts"]) == ["uos-2"]
+    retry_batch_doc = env.store[B64_KEY]
+    assert retry_batch_doc["base64_retry"] is True
+    assert retry_batch_doc["image_context_key"] == IMAGE_KEY
+    assert list(retry_batch_doc["contexts"]) == ["uos-2"]
     assert env.store[IMAGE_KEY]["base64_custom_ids"] == ["uos-2"]
 
     # base64 재시도에서도 실패하면 더 재시도하지 않고 텍스트 단계 값으로 전송
@@ -1128,7 +1128,7 @@ def test_image_fetch_failure_is_retried_with_base64(env, base64_images):
 
 
 def test_unconvertible_images_fall_back_to_text_fields(env, base64_images):
-    _prepare_image_document(env)
+    _prepare_image_batch_doc(env)
     base64_images.add("c.png")
     batches_before = len(env.created_batches)
 
@@ -1143,7 +1143,7 @@ def test_unconvertible_images_fall_back_to_text_fields(env, base64_images):
 
 def test_oversized_base64_request_falls_back(env, base64_images, monkeypatch):
     monkeypatch.setattr(base64_retry, "MAX_REQUEST_BYTES", 10)
-    _prepare_image_document(env)
+    _prepare_image_batch_doc(env)
     batches_before = len(env.created_batches)
 
     result = asyncio.run(
@@ -1155,7 +1155,7 @@ def test_oversized_base64_request_falls_back(env, base64_images, monkeypatch):
 
 
 def test_base64_retry_not_resubmitted_on_reprocess(env, base64_images):
-    _prepare_image_document(env)
+    _prepare_image_batch_doc(env)
     batches_before = len(env.created_batches)
     output = _image_output(env)
 
@@ -1228,7 +1228,7 @@ def test_log_batch_usage():
 
 
 def test_usage_logged_once_after_processing(env):
-    env.store[TEXT_KEY] = _text_document({"uos-0": uos_context("바로전송")})
+    env.store[TEXT_KEY] = _text_batch_doc({"uos-0": uos_context("바로전송")})
     output = jsonl([ok_line("uos-0", FULL)])
 
     env.post_error = RuntimeError("backend down")

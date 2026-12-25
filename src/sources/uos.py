@@ -12,7 +12,7 @@ from parsers.uos_rss_parser import parse_uos_rss
 from sources.base import Source
 from utils.official_url import (
     UOS_HOSTNAME,
-    filter_official_url,
+    pick_official_url,
     plain_text_to_link_blocks,
 )
 
@@ -85,7 +85,7 @@ class UosSource(Source):
                 {"type": UrlType.SOURCE_ORIGINAL, "url": page["source_url"]},
                 {
                     "type": UrlType.OFFICIAL,
-                    "url": filter_official_url(
+                    "url": pick_official_url(
                         plain_text_to_link_blocks(page_text), page["source_url"]
                     ),
                 },

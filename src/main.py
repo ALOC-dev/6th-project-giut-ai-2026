@@ -15,7 +15,7 @@ import logging
 
 from api.batch_task import is_batch_task_event, run_batch_task
 from api.webhook import handle_webhook, is_api_gateway_event
-from config.settings import settings
+from config.settings import PIPELINE_REQUIRED_SETTINGS, settings
 from services.pipeline.collection import run_scheduled_collection
 from storage.log_store import flush_logs
 
@@ -44,18 +44,20 @@ def _scheduled_time(event: dict) -> datetime:
     return run_at.astimezone(settings.TIMEZONE)
 
 
-def lambda_handler(event: dict, context) -> dict:
+def lambda_handler(event: dict, lambda_context) -> dict:
     try:
         if _is_schedule_event(event):
             run_at = _scheduled_time(event)
+            # 배치를 제출한 뒤에 설정 누락으로 결과 처리가 실패하지 않도록 수집 전에 검사
+            settings.require(*PIPELINE_REQUIRED_SETTINGS)
             logger.info("정기 수집 시작: %s", run_at.isoformat())
             return _loop.run_until_complete(run_scheduled_collection(run_at))
 
         if is_api_gateway_event(event):
-            return _loop.run_until_complete(handle_webhook(event, context))
+            return _loop.run_until_complete(handle_webhook(event, lambda_context))
 
         if is_batch_task_event(event):
-            return _loop.run_until_complete(run_batch_task(event, context))
+            return _loop.run_until_complete(run_batch_task(event, lambda_context))
 
         raise ValueError(f"처리할 수 없는 이벤트: {event}")
     finally:

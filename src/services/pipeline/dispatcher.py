@@ -126,28 +126,28 @@ async def _handle_unfinished_batch(
     - 버려지는 일부 결과도 토큰은 과금되므로 사용량 로그는 기록
     """
     logger.error("완료되지 않은 %s 배치: %s (%s)", request_type, batch.id, batch.status)
-    document = await asyncio.to_thread(load_batch_context, context_s3_key)
-    if document.get("processed_at") or document.get("abandoned_at"):
+    batch_doc = await asyncio.to_thread(load_batch_context, context_s3_key)
+    if batch_doc.get("processed_at") or batch_doc.get("abandoned_at"):
         logger.info(
             "이미 처리가 끝난 %s 배치 컨텍스트: %s", request_type, context_s3_key
         )
         return {"skipped": "already_processed", "context_s3_key": context_s3_key}
-    if document.get("batch_id") not in (None, batch.id):
+    if batch_doc.get("batch_id") not in (None, batch.id):
         # 웹훅 중복 수신: 이미 재제출해 문서의 batch_id가 새 배치로 바뀐 경우
         logger.info("이미 재제출된 %s 배치 이벤트 무시: %s", request_type, batch.id)
         return {"skipped": "already_resubmitted", "context_s3_key": context_s3_key}
-    contexts = document.get("contexts", {})
+    page_contexts = batch_doc.get("contexts", {})
 
-    if document.get("resubmit_count", 0) < MAX_RESUBMITS:
+    if batch_doc.get("resubmit_count", 0) < MAX_RESUBMITS:
         new_batch_id = await resubmit_batch(
             request_type,
             context_s3_key,
-            document,
+            batch_doc,
             batch.id,
             batch.status,
             batch.created_at,
         )
-        log_batch_usage(lines, contexts, request_type, batch.id, batch.created_at)
+        log_batch_usage(lines, page_contexts, request_type, batch.id, batch.created_at)
         return {
             "resubmitted": new_batch_id,
             "previous_batch_id": batch.id,
@@ -163,12 +163,12 @@ async def _handle_unfinished_batch(
 
     logger.error(
         "텍스트 배치 재제출 횟수 초과, 처리 포기 (페이지 %d건): %s",
-        len(contexts),
+        len(page_contexts),
         context_s3_key,
     )
-    document["abandoned_at"] = datetime.now(settings.TIMEZONE)
-    await asyncio.to_thread(save_batch_context, context_s3_key, document)
-    log_batch_usage(lines, contexts, request_type, batch.id, batch.created_at)
+    batch_doc["abandoned_at"] = datetime.now(settings.TIMEZONE)
+    await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
+    log_batch_usage(lines, page_contexts, request_type, batch.id, batch.created_at)
     return {
         "abandoned": batch.id,
         "status": batch.status,

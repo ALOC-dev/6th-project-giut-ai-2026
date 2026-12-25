@@ -3,7 +3,7 @@
 import pytest
 
 from utils.official_url import (
-    filter_official_url,
+    pick_official_url,
     normalize_hostname,
     plain_text_to_link_blocks,
 )
@@ -12,7 +12,7 @@ UOS_URL = "https://www.uos.ac.kr/korNotice/view.do?seq=1"
 
 
 def _pick(text: str, source_url: str = UOS_URL) -> str | None:
-    return filter_official_url(plain_text_to_link_blocks(text), source_url)
+    return pick_official_url(plain_text_to_link_blocks(text), source_url)
 
 
 def test_normalize_hostname():

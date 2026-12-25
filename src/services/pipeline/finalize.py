@@ -7,9 +7,9 @@ import logging
 import requests
 
 from api.dto import CompetitionBatchRequest
-from common.types import ActivityKindEnum, CategoryEnum, TargetParticipantsEnum
+from common.types import ActivityKind, Category, TargetParticipants
 from config.settings import settings
-from llm.dto import ExtractedFields
+from llm.schema import ExtractedFields
 from llm.prompts import FIELDS_DESCRIPTION
 from services.backend_client import is_permanent_error, post_competitions
 from storage.batch_context import save_batch_context
@@ -31,9 +31,9 @@ def ensure_valid_activity(fields: dict) -> None:
     activity_kind = fields.get("activity_kind")
 
     error_message = ""
-    if activity_kind == ActivityKindEnum.INVALID_ACTIVITY:
+    if activity_kind == ActivityKind.INVALID_ACTIVITY:
         error_message = "공모전 및 대외활동에 해당하지 않습니다."
-    elif target_participants == TargetParticipantsEnum.NONE:
+    elif target_participants == TargetParticipants.NONE:
         error_message = "대학(원)생이 참가할 수 없는 활동입니다."
     elif (
         application_end_at is not None
@@ -80,7 +80,7 @@ def deserialize_fields(fields: dict) -> dict:
     if not fields:
         return {}
     return (
-        ExtractedFields.select_fields(list(fields)).model_validate(fields).to_dict()
+        ExtractedFields.subset_model(list(fields)).model_validate(fields).to_dict()
     )
 
 
@@ -107,7 +107,7 @@ def finalize_competition(fields: dict) -> dict:
     """카테고리 기본값 지정 후 전송 전 개별 검증"""
     if not fields["category"]:
         # 카테고리 분류에 실패했을 경우 '기타'로 분류
-        fields["category"] = [CategoryEnum.ETC]
+        fields["category"] = [Category.ETC]
 
     # 백엔드 전송 시 한 건 때문에 전체 요청이 실패하지 않도록 미리 개별 검증
     CompetitionBatchRequest.model_validate(fields)
@@ -131,7 +131,7 @@ def report_failures(kind: str, context_s3_key: str, failed: dict[str, str]) -> N
         )
 
 
-async def post_once(context_s3_key: str, document: dict, competitions: list[dict]) -> bool:
+async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dict]) -> bool:
     """백엔드 전송 후 문서에 backend_sent_at 기록 (이후 단계 실패로 재처리될 때 중복 전송 방지)
 
     - 요청 내용 문제인 4xx(400, 422 등): 웹훅 재전송으로 반복 실패하지 않도록 예외를 전파하지 않고
@@ -140,7 +140,7 @@ async def post_once(context_s3_key: str, document: dict, competitions: list[dict
     (상태 코드 분류는 backend_client의 재시도 정책 참고)
     반환값: 백엔드에 전송했는지(이미 전송한 경우 포함)
     """
-    if document.get("backend_sent_at"):
+    if batch_doc.get("backend_sent_at"):
         logger.info("이미 백엔드로 전송된 컨텍스트, 전송 생략: %s", context_s3_key)
         return True
     if competitions:
@@ -156,20 +156,20 @@ async def post_once(context_s3_key: str, document: dict, competitions: list[dict
                 exc.response.status_code,
                 context_s3_key,
             )
-            document["backend_error"] = {
+            batch_doc["backend_error"] = {
                 "status_code": exc.response.status_code,
                 "body": exc.response.text[:2000],
                 "at": datetime.now(settings.TIMEZONE),
             }
-            document["unsent_competitions"] = competitions
-            await asyncio.to_thread(save_batch_context, context_s3_key, document)
+            batch_doc["unsent_competitions"] = competitions
+            await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
             return False
-    document["backend_sent_at"] = datetime.now(settings.TIMEZONE)
-    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    batch_doc["backend_sent_at"] = datetime.now(settings.TIMEZONE)
+    await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
     return True
 
 
-async def mark_processed(context_s3_key: str, document: dict) -> None:
+async def mark_processed(context_s3_key: str, batch_doc: dict) -> None:
     """웹훅 중복 수신 시 다시 처리하지 않도록 컨텍스트 문서에 처리 완료 시각 기록"""
-    document["processed_at"] = datetime.now(settings.TIMEZONE)
-    await asyncio.to_thread(save_batch_context, context_s3_key, document)
+    batch_doc["processed_at"] = datetime.now(settings.TIMEZONE)
+    await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)

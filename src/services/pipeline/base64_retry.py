@@ -23,7 +23,7 @@ CONVERT_CONCURRENCY = 8
 
 
 async def build_base64_requests(
-    contexts: dict[str, dict],
+    page_contexts: dict[str, dict],
 ) -> tuple[dict[str, dict], list[dict]]:
     """이미지 컨텍스트(custom_id별 source, fields, keys)로 base64 이미지 요청 줄 생성
 
@@ -44,16 +44,16 @@ async def build_base64_requests(
         results = await asyncio.gather(*(convert(url) for url in urls))
         return [data_url for data_url in results if data_url]
 
-    custom_ids = list(contexts)
+    custom_ids = list(page_contexts)
     converted = await asyncio.gather(
-        *(convert_page(contexts[custom_id]) for custom_id in custom_ids)
+        *(convert_page(page_contexts[custom_id]) for custom_id in custom_ids)
     )
 
     retry_contexts: dict[str, dict] = {}
     lines: list[dict] = []
     total_bytes = 0
     for custom_id, data_urls in zip(custom_ids, converted):
-        context = contexts[custom_id]
+        context = page_contexts[custom_id]
         source_url = context.get("source_url")
         if not data_urls:
             logger.warning("base64로 변환할 이미지가 없어 재시도 제외: %s", source_url)
@@ -85,7 +85,7 @@ async def build_base64_requests(
     logger.info(
         "base64 재시도 요청 %d건 생성 (대상 %d건, %.1fMB)",
         len(lines),
-        len(contexts),
+        len(page_contexts),
         total_bytes / 1024 / 1024,
     )
     return retry_contexts, lines
