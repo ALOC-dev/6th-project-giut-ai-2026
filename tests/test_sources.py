@@ -180,6 +180,9 @@ def fake_env(monkeypatch):
         monkeypatch.setattr(
             module, "save_batch_context", lambda k, d: env.saved.__setitem__(k, d)
         )
+    monkeypatch.setattr(
+        batch_jobs, "load_batch_context_if_exists", lambda key: env.saved.get(key)
+    )
     return env
 
 

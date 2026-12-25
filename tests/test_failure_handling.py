@@ -12,7 +12,7 @@ import requests
 
 from services import backend_client
 from services.batch import jobs as batch_jobs
-from storage import collector_state
+from storage import batch_context, collector_state
 
 
 # ---------- 수집 상태 S3 오류 ----------
@@ -138,6 +138,24 @@ def test_is_permanent_error(status_code, permanent):
     assert backend_client.is_permanent_error(requests.HTTPError()) is False
 
 
+
+# ---------- 컨텍스트 문서 존재 여부 ----------
+
+
+def test_batch_context_if_exists(monkeypatch):
+    monkeypatch.setattr(batch_context, "_s3", FakeS3(body='{"batch_id": "b"}'))
+    assert batch_context.load_batch_context_if_exists("k") == {"batch_id": "b"}
+
+    monkeypatch.setattr(batch_context, "_s3", FakeS3(error_code="NoSuchKey"))
+    assert batch_context.load_batch_context_if_exists("k") is None
+
+
+def test_batch_context_if_exists_propagates_other_errors(monkeypatch):
+    """권한 오류 등은 '문서 없음'으로 보면 중복 제출될 수 있으므로 예외 전파"""
+    monkeypatch.setattr(batch_context, "_s3", FakeS3(error_code="AccessDenied"))
+    with pytest.raises(ClientError):
+        batch_context.load_batch_context_if_exists("k")
+
 # ---------- 배치 생성 실패 시 입력 파일 정리 ----------
 
 
@@ -171,6 +189,7 @@ def test_submit_batch_deletes_input_file_when_create_fails(monkeypatch):
         batch_jobs, "client", SimpleNamespace(files=Files(), batches=Batches())
     )
     monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
+    monkeypatch.setattr(batch_jobs, "load_batch_context_if_exists", saved.get)
     monkeypatch.setattr(
         batch_jobs, "save_batch_context", lambda k, d: saved.__setitem__(k, dict(d))
     )
@@ -349,7 +368,9 @@ def submit_env(monkeypatch):
             raise RuntimeError("s3 down")
         env.store[key] = json.loads(json.dumps(batch_doc, default=str))
 
-    def load(key):
+    def load_if_exists(key):
+        if key not in env.store:
+            return None
         return json.loads(json.dumps(env.store[key]))
 
     monkeypatch.setattr(
@@ -357,7 +378,7 @@ def submit_env(monkeypatch):
     )
     monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
     monkeypatch.setattr(batch_jobs, "save_batch_context", save)
-    monkeypatch.setattr(batch_jobs, "load_batch_context", load)
+    monkeypatch.setattr(batch_jobs, "load_batch_context_if_exists", load_if_exists)
     return env
 
 
@@ -408,6 +429,8 @@ def test_submit_batch_reuse_keeps_document_progress(submit_env):
 
 
 def test_submit_batch_ignores_other_and_resubmitted_batches(submit_env):
+    # 이전 실행이 문서를 저장한 뒤 배치 생성에 실패함 → 목록을 조회해야 하는 경우
+    submit_env.store["key"] = _saved_before_create()
     submit_env.listed = [
         SimpleNamespace(
             id="other-key",
@@ -433,22 +456,63 @@ def test_submit_batch_ignores_other_and_resubmitted_batches(submit_env):
     assert len(submit_env.created) == 1
 
 
-def test_submit_batch_propagates_lookup_failure_before_any_side_effect(
-    submit_env, monkeypatch
-):
-    """기존 배치 조회가 실패하면 업로드·배치 생성 전에 예외 전파 (재시도해도 중복 위험 없음)"""
+def _saved_before_create() -> dict:
+    """이전 실행이 배치 생성 직전에 저장한 문서 (batch_id 없음)"""
+    return {
+        "window_start": "2026-11-29T00:00:00+09:00",
+        "window_end": WINDOW_END,
+        "batch_id": None,
+        "input_file_id": "file-old",
+        "contexts": {"uos-0": {"n": "a"}},
+    }
 
-    def failing_list(limit=None):
+
+@pytest.fixture
+def failing_list(monkeypatch):
+    """배치 목록 조회가 실패하도록 만들고 호출 횟수를 기록"""
+    calls = []
+
+    def failing(limit=None):
+        calls.append(limit)
         raise RuntimeError("openai list down")
 
-    monkeypatch.setattr(batch_jobs.client.batches, "list", failing_list)
+    monkeypatch.setattr(batch_jobs.client.batches, "list", failing)
+    return calls
+
+
+def test_first_submit_does_not_need_batch_list(submit_env, failing_list):
+    """S3 문서가 없으면 이전에 만든 배치가 있을 수 없으므로 목록 조회 없이 제출"""
+    batch_id, _ = _submit({"uos-0": {"n": "a"}})
+
+    assert batch_id == "batch-1"
+    assert failing_list == []
+
+
+def test_saved_batch_id_is_reused_without_batch_list(submit_env, failing_list):
+    """S3 문서에 batch_id가 있으면 목록 조회 없이 그 배치를 사용"""
+    submit_env.store["key"] = {**_saved_before_create(), "batch_id": "batch-saved"}
+
+    batch_id, _ = _submit({"uos-0": {"n": "a"}})
+
+    assert batch_id == "batch-saved"
+    assert submit_env.created == []
+    assert failing_list == []
+
+
+def test_lookup_failure_propagates_when_previous_batch_is_unknown(
+    submit_env, failing_list
+):
+    """문서는 있는데 batch_id가 없으면 이전 배치 생성 여부를 목록으로만 알 수 있음
+    → 조회 실패 시 업로드·배치 생성 전에 예외 전파 (재시도해도 중복 위험 없음)"""
+    submit_env.store["key"] = _saved_before_create()
 
     with pytest.raises(RuntimeError, match="openai list down"):
         _submit({"uos-0": {"n": "a"}})
 
+    assert failing_list == [100]
     assert submit_env.uploaded == []
     assert submit_env.created == []
-    assert submit_env.store == {}
+    assert submit_env.store["key"] == _saved_before_create()
 
 
 @pytest.mark.parametrize(

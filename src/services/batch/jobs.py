@@ -4,7 +4,8 @@
 - 결과 처리에 필요한 페이지 정보는 custom_id별로 S3 컨텍스트 문서에 저장
 - S3 키는 배치 metadata의 context_s3_key에 기록
 - 배치 생성 후 컨텍스트 저장이 실패해 재시도되면 같은 배치를 다시 만들지 않도록,
-  생성 전에 같은 context_s3_key로 이미 만든 배치가 있는지 조회 (_find_batch)
+  생성 전에 저장된 문서와 같은 context_s3_key로 이미 만든 배치가 있는지 확인
+  (배치 목록 조회(_find_batch)는 문서만으로 판단할 수 없을 때만 사용)
 """
 
 import asyncio
@@ -20,7 +21,7 @@ from services.batch.request_lines import BATCH_ENDPOINT
 from storage.batch_context import (
     base64_retry_context_key,
     image_batch_context_key,
-    load_batch_context,
+    load_batch_context_if_exists,
     save_batch_context,
 )
 
@@ -103,19 +104,35 @@ def _lookup_start(batch_doc: dict) -> int:
     return int(time.time() - _DEFAULT_LOOKUP_WINDOW.total_seconds())
 
 
+async def _previous_batch_id(context_s3_key: str, saved: dict) -> str | None:
+    """이전 실행이 저장된 문서(saved)로 만든 배치 id (만들지 못했으면 None)
+
+    - 문서에 batch_id가 있으면 그 배치 (재제출됐으면 재제출 배치)
+    - 없으면 배치 생성 직후 저장에 실패했거나 생성 자체가 실패한 경우라 배치 목록에서 조회
+      (이 조회가 실패하면 중복 제출 여부를 판단할 수 없으므로 예외 전파 → 재시도)
+    """
+    if saved.get("batch_id"):
+        return saved["batch_id"]
+    batch = await _find_batch(context_s3_key, _lookup_start(saved))
+    return batch.id if batch else None
+
+
 async def _adopt_existing_batch(
-    request_type: BatchRequestType, batch, context_s3_key: str, batch_doc: dict
+    request_type: BatchRequestType,
+    batch_id: str,
+    context_s3_key: str,
+    batch_doc: dict,
+    saved: dict,
 ) -> str:
     """이전 실행에서 만든 배치를 이어서 사용
 
-    배치 입력과 맞는 것은 배치 생성 전에 저장한 S3 문서이므로
+    배치 입력과 맞는 것은 배치 생성 전에 저장한 S3 문서(saved)이므로
     (재수집한 batch_doc은 custom_id 대응이 달라졌을 수 있음) S3 문서에 batch_id만 기록하고
     호출 측 batch_doc도 S3 문서 내용으로 교체
     반환값: 문서에 기록된 batch_id (재제출됐으면 재제출 배치)
     """
-    saved = await asyncio.to_thread(load_batch_context, context_s3_key)
     if saved.get("batch_id") is None:
-        saved["batch_id"] = batch.id
+        saved["batch_id"] = batch_id
         await asyncio.to_thread(save_batch_context, context_s3_key, saved)
     logger.warning(
         "%s 배치가 이미 있어 다시 제출하지 않음: %s (context=%s)",
@@ -199,13 +216,20 @@ async def submit_batch(
     batch_doc: window_start, window_end, contexts를 포함한 컨텍스트 문서 (input_file_id, batch_id 기록됨)
     이 문서로 이미 만든 배치가 있으면(이전 실행이 생성 후 저장에 실패하고 재시도된 경우)
     새로 제출하지 않고 그 배치를 사용 (_adopt_existing_batch)
+
+    이전 실행의 배치 생성은 반드시 S3 문서 저장 뒤에 일어나므로
+    - S3 문서가 없으면: 만든 배치가 있을 수 없어 배치 목록 조회 없이 바로 제출
+    - S3 문서에 batch_id가 있으면: 그 배치를 사용
+    - S3 문서에 batch_id가 없으면: 배치 목록에서 조회 (이 경우만 목록 조회 실패 시 예외)
     반환값: batch_id
     """
-    existing = await _find_batch(context_s3_key, _lookup_start(batch_doc))
-    if existing:
-        return await _adopt_existing_batch(
-            request_type, existing, context_s3_key, batch_doc
-        )
+    saved = await asyncio.to_thread(load_batch_context_if_exists, context_s3_key)
+    if saved is not None:
+        previous_batch_id = await _previous_batch_id(context_s3_key, saved)
+        if previous_batch_id:
+            return await _adopt_existing_batch(
+                request_type, previous_batch_id, context_s3_key, batch_doc, saved
+            )
 
     jsonl = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
     input_file = await client.files.create(
@@ -261,7 +285,7 @@ async def submit_image_batch(
         window_start, window_end: 수집 구간 (텍스트 배치와 동일)
         text_context_key: 짝이 되는 텍스트 배치 컨텍스트 키
         batch_id, input_file_id: 제출한 이미지 배치 정보
-        page_contexts: custom_id별
+        contexts: custom_id별
             fields: 텍스트 단계까지 합쳐진 CompetitionBatchRequest 필드
             keys: 이미지에서 추출을 요청한 비어 있는 필드
             reference_date: 연도 없는 날짜를 해석하는 기준일 (텍스트 단계와 같은 값)
