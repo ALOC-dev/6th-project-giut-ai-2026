@@ -4,6 +4,7 @@
   (API Gateway 29초 제한, 응답 지연으로 인한 OpenAI 웹훅 재전송·동시 처리 방지)
 - 처리: Lambda가 {"task": "process_batch", ...} 이벤트로 다시 호출되어 process_completed_batch 실행
   실패 시 예외를 전파해 Lambda 비동기 재시도(기본 2회), 끝까지 실패하면 on-failure destination/DLQ로 전달
+  성공하면 반환값(backend_response 포함)이 on-success destination(SNS → 이메일·SQS)으로 전달
 
 필요한 권한: Lambda 실행 역할에 자기 자신에 대한 lambda:InvokeFunction
 """

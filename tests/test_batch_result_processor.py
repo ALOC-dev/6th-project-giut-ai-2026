@@ -143,6 +143,7 @@ class FakeEnv:
             if env.post_error:
                 raise env.post_error
             env.posted.append(competitions)
+            return _response(201, '{"message": "등록됨"}'.encode())
 
         fake_client = SimpleNamespace(files=Files(), batches=Batches())
         # 배치 조회(dispatcher)와 배치 제출(batch_jobs) 양쪽에서 사용
@@ -607,6 +608,7 @@ def test_process_image_batch_results(env):
         "sent": 2,
         "failed": 0,
         "backend_error": None,
+        "backend_response": {"status_code": 201, "body": {"message": "등록됨"}},
         "base64_retry_requests": 0,
         "base64_batch_id": None,
         "context_s3_key": IMAGE_KEY,
@@ -932,11 +934,43 @@ def test_in_progress_batch_is_skipped(env):
     assert env.lock_history == []  # 진행 중인 배치는 잠금을 잡지 않음
 
 
-def _http_error(status_code: int) -> requests.HTTPError:
+def _response(status_code: int, content: bytes) -> requests.Response:
     response = requests.Response()
     response.status_code = status_code
-    response._content = b'{"message": "invalid"}'
-    return requests.HTTPError(response=response)
+    response.encoding = "utf-8"
+    response._content = content
+    return response
+
+
+def _http_error(status_code: int) -> requests.HTTPError:
+    return requests.HTTPError(response=_response(status_code, b'{"message": "invalid"}'))
+
+
+def test_summarize_response_non_json_and_oversized():
+    assert finalize.summarize_response(_response(200, b"ok"))["body"] == "ok"
+    big = _response(200, b'"' + b"a" * finalize.MAX_RESPONSE_BODY_BYTES + b'"')
+    assert len(finalize.summarize_response(big)["body"]) < finalize.MAX_RESPONSE_BODY_BYTES
+
+
+def test_backend_response_kept_when_reprocessed_after_send(env, monkeypatch):
+    """전송 후 단계가 실패해 재시도돼도 처음 받은 백엔드 응답을 반환 (다시 전송하지 않음)"""
+    env.store[TEXT_KEY] = _text_batch_doc({"uos-0": uos_context("전송됨")})
+    output = jsonl([ok_line("uos-0", FULL)])
+
+    def fail(states):
+        raise RuntimeError("s3 down")
+
+    with monkeypatch.context() as m:
+        m.setattr(text_stage, "save_collector_state", fail)
+        with pytest.raises(RuntimeError, match="s3 down"):
+            asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
+    result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
+
+    assert len(env.posted) == 1
+    assert result["backend_response"] == {
+        "status_code": 201,
+        "body": {"message": "등록됨"},
+    }
 
 
 def test_permanent_backend_rejection_stops_webhook_retry(env):
@@ -949,6 +983,10 @@ def test_permanent_backend_rejection_stops_webhook_retry(env):
     )
 
     assert result["sent"] == 0 and result["backend_error"] == 422
+    assert result["backend_response"] == {
+        "status_code": 422,
+        "body": {"message": "invalid"},
+    }
     batch_doc = env.store[TEXT_KEY]
     assert batch_doc["backend_error"]["status_code"] == 422
     assert [c["title"] for c in batch_doc["unsent_competitions"]] == ["거부됨"]

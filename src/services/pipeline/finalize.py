@@ -131,6 +131,23 @@ def report_failures(kind: str, context_s3_key: str, failed: dict[str, str]) -> N
         )
 
 
+# Lambda 반환값이 on-success destination(SNS·SQS, 메시지 256KB 제한)으로 전달되므로 응답 본문 크기를 제한
+MAX_RESPONSE_BODY_BYTES = 100_000
+TRUNCATED_BODY_CHARS = 20_000
+
+
+def summarize_response(response: requests.Response) -> dict:
+    """성공 알림에 담을 백엔드 응답 (JSON이면 파싱한 값, 아니거나 너무 크면 문자열)"""
+    if len(response.content) > MAX_RESPONSE_BODY_BYTES:
+        body = response.text[:TRUNCATED_BODY_CHARS] + "...(생략)"
+    else:
+        try:
+            body = response.json()
+        except ValueError:
+            body = response.text
+    return {"status_code": response.status_code, "body": body}
+
+
 async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dict]) -> bool:
     """백엔드 전송 후 문서에 backend_sent_at 기록 (이후 단계 실패로 재처리될 때 중복 전송 방지)
 
@@ -138,6 +155,7 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
       문서에 backend_error와 전송하지 못한 목록(unsent_competitions)을 남겨 수동 재전송
     - 그 외 실패(5xx, 연결 오류, 401/403/408/429): 예외 전파 → Lambda 비동기 재시도
     (상태 코드 분류는 backend_client의 재시도 정책 참고)
+    백엔드 응답(거부 응답 포함)은 문서의 backend_response에 저장 (재처리돼도 알림에 담을 수 있도록)
     반환값: 백엔드에 전송했는지(이미 전송한 경우 포함)
     """
     if batch_doc.get("backend_sent_at"):
@@ -145,9 +163,10 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
         return True
     if competitions:
         try:
-            await asyncio.to_thread(
+            response = await asyncio.to_thread(
                 post_competitions, competitions, settings.X_AI_API_KEY
             )
+            batch_doc["backend_response"] = summarize_response(response)
         except requests.HTTPError as exc:
             if not is_permanent_error(exc):
                 raise
@@ -161,6 +180,7 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
                 "body": exc.response.text[:2000],
                 "at": datetime.now(settings.TIMEZONE),
             }
+            batch_doc["backend_response"] = summarize_response(exc.response)
             batch_doc["unsent_competitions"] = competitions
             await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
             return False
