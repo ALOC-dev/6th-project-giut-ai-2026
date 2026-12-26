@@ -1,0 +1,62 @@
+name: Deploy Lambda
+
+# main에 Lambda 코드(src)나 빌드 스크립트 변경이 반영되면 테스트 → 빌드 → Lambda 코드 업데이트
+on:
+    push:
+        branches: [main]
+        paths:
+            - "src/**"
+            - "scripts/build_lambda.py"
+            - ".github/workflows/lambda_deployment.yml"
+    workflow_dispatch:
+
+# 배포가 겹치면 앞의 배포를 끝까지 마친 뒤 다음 배포 실행
+concurrency:
+    group: lambda-deploy
+    cancel-in-progress: false
+
+permissions:
+    contents: read
+
+jobs:
+    deploy:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        env:
+            AWS_REGION: ${{ vars.AWS_REGION }}
+            LAMBDA_FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
+
+        steps:
+            - uses: actions/checkout@v4
+
+            # Lambda 런타임(python3.13)과 맞춤
+            - uses: actions/setup-python@v5
+              with:
+                  python-version: "3.13"
+                  cache: pip
+                  cache-dependency-path: src/requirements.txt
+
+            - name: Install dependencies
+              run: python -m pip install -r src/requirements.txt pytest
+
+            # 테스트가 실패하면 배포하지 않음 (boto3 클라이언트 생성에 리전만 필요)
+            - name: Test
+              run: python -m pytest tests -q
+
+            - name: Build
+              run: python scripts/build_lambda.py
+
+            - uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+                  aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+                  aws-region: ${{ vars.AWS_REGION }}
+
+            # 코드 업데이트 후 새 코드로 실행되는 상태가 될 때까지 대기
+            - name: Update Lambda code
+              run: |
+                  aws lambda update-function-code \
+                    --function-name "$LAMBDA_FUNCTION_NAME" \
+                    --zip-file fileb://build/lambda.zip \
+                    --query '{version: Version, sha256: CodeSha256, size: CodeSize}'
+                  aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION_NAME"
