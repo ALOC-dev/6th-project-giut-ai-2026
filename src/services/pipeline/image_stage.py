@@ -156,6 +156,7 @@ async def process_image_batch_results(
     (base64 재시도 배치에서 또 실패하면 텍스트 단계 값으로 전송)
 
     반환값: total(이미지 요청 페이지 수), sent(전송 건수), failed, backend_error,
+        backend_response(백엔드 응답 status_code·body, 전송하지 않았으면 None),
         base64_retry_requests(base64로 재시도한 페이지 수), base64_batch_id, context_s3_key
     """
     batch_doc = await asyncio.to_thread(load_batch_context, context_s3_key)
@@ -196,6 +197,7 @@ async def process_image_batch_results(
         "sent": len(competitions) if sent else 0,
         "failed": len(failed),
         "backend_error": (batch_doc.get("backend_error") or {}).get("status_code"),
+        "backend_response": batch_doc.get("backend_response"),
         "base64_retry_requests": len(retry_ids),
         "base64_batch_id": batch_doc.get("base64_batch_id"),
         "context_s3_key": context_s3_key,

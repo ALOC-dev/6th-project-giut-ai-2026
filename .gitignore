@@ -8,8 +8,5 @@
 .env
 tmp/
 
-# 임시 (배포관련)
-.github/workflows/
-
 # Lambda 배포 빌드 결과물 (scripts/build_lambda.py)
 build/

@@ -114,7 +114,8 @@ async def process_text_batch_results(
     실패 시 예외를 그대로 전파하며 수집 상태는 갱신하지 않음 (다음 수집에서 재시도)
     이미 처리 완료된 컨텍스트면 아무것도 하지 않음 (웹훅 중복 수신 대비)
 
-    반환값: total(페이지 수), sent(전송 건수), image_requests(이미지 배치 요청 수),
+    반환값: total(페이지 수), sent(전송 건수), failed, backend_error,
+        backend_response(백엔드 응답 status_code·body, 전송하지 않았으면 None), image_requests(이미지 배치 요청 수),
         image_batch_id, image_context_s3_key, context_s3_key
     """
     batch_doc = await asyncio.to_thread(load_batch_context, context_s3_key)
@@ -170,6 +171,7 @@ async def process_text_batch_results(
         "sent": len(competitions) if sent else 0,
         "failed": len(failed),
         "backend_error": (batch_doc.get("backend_error") or {}).get("status_code"),
+        "backend_response": batch_doc.get("backend_response"),
         "image_requests": len(image_lines),
         "image_batch_id": image_batch_id,
         "image_context_s3_key": image_context_s3_key,
