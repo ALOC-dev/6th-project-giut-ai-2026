@@ -20,6 +20,8 @@ permissions:
 
 jobs:
     deploy:
+        # 수동 실행(workflow_dispatch) 시 다른 브랜치가 배포되지 않도록 제한
+        if: github.ref == 'refs/heads/main'
         runs-on: ubuntu-latest
         timeout-minutes: 15
         env:

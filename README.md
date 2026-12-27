@@ -162,7 +162,7 @@ OpenAI 클라이언트는 테스트용 객체로 대체되므로 API 키가 없�
 
 ## 📦 배포
 
-`src/`, `scripts/build_lambda.py`, 배포 워크플로 중 하나가 변경되어 `main`에 반영되면 GitHub Actions가 테스트와 빌드를 거쳐 Lambda 코드를 업데이트합니다. Actions 탭에서 `Deploy Lambda`를 직접 실행할 수도 있습니다.
+`src/`, `scripts/build_lambda.py`, 배포 워크플로 중 하나가 변경되어 `main`에 반영되면 GitHub Actions가 테스트와 빌드를 거쳐 Lambda 코드를 업데이트합니다. Actions 탭에서 `Deploy Lambda`를 직접 실행할 수도 있으며, 이때도 `main` 브랜치에서만 배포됩니다.
 
 저장소에 다음 값을 등록해야 합니다.
 
@@ -170,7 +170,7 @@ OpenAI 클라이언트는 테스트용 객체로 대체되므로 API 키가 없�
 - **Secrets:** `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
 - **Secrets (PR 리뷰용):** `CLAUDE_CODE_OAUTH_TOKEN`
 
-배포 패키지만 만들려면 다음 명령을 실행합니다. 어느 운영체제에서 실행해도 Linux x86_64용 패키지를 내려받아 `build/lambda.zip`을 생성합니다.
+배포 패키지만 만들려면 다음 명령을 실행합니다. 모든 운영체제에서 Linux x86_64용 패키지를 내려받아 `build/lambda.zip`을 생성 가능합니다.
 
 ```bash
 python scripts/build_lambda.py
@@ -178,13 +178,14 @@ python scripts/build_lambda.py
 
 ### AWS 리소스 설정
 
-워크플로는 Lambda 코드만 업데이트합니다. 아래 리소스는 AWS에서 별도로 설정합니다.
+워크플로는 Lambda 코드만 업데이트합니다. 아래 목록은 AWS에서 별도로 설정할 리소스입니다.
 
 - **Lambda:** Python 3.13 런타임, x86_64 아키텍처, 핸들러 `main.lambda_handler`
-- **실행 역할:** 자기 자신에 대한 `lambda:InvokeFunction`, 사용하는 버킷에 대한 `s3:GetObject`·`s3:PutObject`·`s3:DeleteObject`·`s3:ListBucket`
+- **Lambda 실행 역할:** 자기 자신에 대한 `lambda:InvokeFunction`, 사용하는 버킷에 대한 `s3:GetObject`·`s3:PutObject`·`s3:DeleteObject`·`s3:ListBucket`
+- **배포용 액세스 키:** GitHub Actions가 사용하는 키. 대상 함수에 대한 `lambda:UpdateFunctionCode`·`lambda:GetFunctionConfiguration` 권한이 필요합니다.
 - **EventBridge:** 한국 시간 00시와 12시에 호출. EventBridge Scheduler를 사용하면 대상 입력을 `{"scheduled_time": "<aws.scheduler.scheduled-time>"}`로 지정합니다.
 - **API Gateway:** `POST /webhook/openai/text`와 `POST /webhook/openai/images`를 Lambda 프록시 통합으로 연결
-- **비동기 호출 대상:** 성공 시 백엔드 응답이 담긴 처리 결과를 SNS로, 실패 시 이벤트를 DLQ 등으로 전달하도록 설정
+- **비동기 호출 대상:** 성공 시 백엔드 응답이 담긴 처리 결과를, 실패 시 이벤트를 SNS로 전달하도록 설정
 
 ### OpenAI 웹훅 등록
 
