@@ -131,7 +131,7 @@ def report_failures(kind: str, context_s3_key: str, failed: dict[str, str]) -> N
         )
 
 
-# Lambda 반환값이 on-success destination(SNS·SQS, 메시지 256KB 제한)으로 전달되므로 응답 본문 크기를 제한
+# Lambda 반환값이 on-success destination(SNS, 메시지 256KB 제한)으로 전달되므로 응답 본문 크기를 제한
 MAX_RESPONSE_BODY_BYTES = 100_000
 TRUNCATED_BODY_CHARS = 20_000
 
