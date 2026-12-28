@@ -30,7 +30,10 @@ asyncio.set_event_loop(_loop)
 
 
 def _is_schedule_event(event: dict) -> bool:
-    return event.get("source") == "aws.events" or "scheduled_time" in event
+    return (
+        event.get("source") in ("aws.events", "aws.scheduler")
+        or "scheduled_time" in event
+    )
 
 
 def _scheduled_time(event: dict) -> datetime:
