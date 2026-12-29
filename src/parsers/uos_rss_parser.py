@@ -56,6 +56,8 @@ def _extract_image_sources(html: str) -> list[str]:
 
 
 def parse_uos_rss(url: str, timeout: float = 30) -> list[dict[str, str | list[str]]]:
+    # 시립대는 공개 페이지도 SSO 로그인 확인 페이지로 301 리다이렉트하면서 그 응답 본문에 RSS를 담아 보냄
+    # 리다이렉트를 따라가면 JavaScript가 필요한 HTML을 받게 되므로 첫 응답의 본문을 읽음
     response = requests.get(
         url,
         headers={
@@ -63,13 +65,17 @@ def parse_uos_rss(url: str, timeout: float = 30) -> list[dict[str, str | list[st
             "Accept": "application/rss+xml, application/xml, text/xml, */*",
         },
         timeout=timeout,
+        allow_redirects=False,
     )
     response.raise_for_status()
 
     # 바이트를 전달하면 feedparser가 XML의 문자 인코딩 처리
     feed = feedparser.parse(response.content)
-    if not feed.version or feed.bozo:
-        raise ValueError(f"RSS 피드 파싱 오류: {feed.get('bozo_exception', url)}")
+    if not feed.get("version") or feed.bozo:
+        raise ValueError(
+            f"RSS 피드 파싱 오류 (HTTP {response.status_code}): "
+            f"{feed.get('bozo_exception', 'RSS 형식이 아님')}"
+        )
 
     return [
         {

@@ -11,7 +11,7 @@ from api import batch_task
 from config.settings import settings
 import main
 from services import backend_client, notification
-from storage import batch_context, log_store
+from storage import batch_context, failed_attempts, log_store
 from storage.failed_attempts import record_failed_attempt
 
 SUCCESS_TOPIC = "arn:aws:sns:ap-northeast-2:123:giut-success"
@@ -75,13 +75,23 @@ class FakeAttemptStore:
     def put_object(self, Bucket, Key, Body, **kwargs):
         self.objects[Key] = Body
 
+    def delete_object(self, Bucket, Key):
+        self.objects.pop(Key, None)
 
-@pytest.fixture
-def attempt_store(sns, monkeypatch):
+
+@pytest.fixture(autouse=True)
+def fake_attempt_s3(monkeypatch):
+    """실패 횟수 기록·삭제가 실제 S3로 가지 않도록 모든 테스트에서 대체"""
     fake = FakeAttemptStore()
     monkeypatch.setattr(batch_context, "_s3", fake)
-    monkeypatch.setattr(notification, "record_failed_attempt", record_failed_attempt)
+    monkeypatch.setattr(failed_attempts, "_s3", fake)
     return fake
+
+
+@pytest.fixture
+def attempt_store(sns, fake_attempt_s3, monkeypatch):
+    monkeypatch.setattr(notification, "record_failed_attempt", record_failed_attempt)
+    return fake_attempt_s3
 
 
 @pytest.fixture
@@ -371,17 +381,72 @@ def test_only_last_attempt_is_notified(sns, s3, attempt_store, monkeypatch):
         main.lambda_handler(EVENT, _context("req-a"))
     (call,) = sns.published
     assert _message_json(call["Message"])["requestContext"]["requestId"] == "req-a"
+    # 재시도가 끝난 req-a의 횟수만 삭제
+    assert [key.split("/")[-1] for key in attempt_store.objects] == ["req-b.json"]
 
 
 def test_recovered_retry_sends_only_success(sns, s3, attempt_store, monkeypatch):
     _process_returning(monkeypatch, RuntimeError("temporary"))
     with pytest.raises(RuntimeError, match="^temporary$"):
         main.lambda_handler(EVENT, CONTEXT)
+    assert len(attempt_store.objects) == 1
 
     _process_returning(monkeypatch, {"backend_response": RESPONSE})
     main.lambda_handler(EVENT, CONTEXT)
 
     assert [call["TopicArn"] for call in sns.published] == [SUCCESS_TOPIC]
+    assert attempt_store.objects == {}
+
+
+def test_attempts_are_cleared_even_if_result_notification_fails(
+    sns, s3, attempt_store, monkeypatch
+):
+    """처리에 성공했으면 알림이 예외로 끝나도 이전 실패 횟수가 남지 않음"""
+    _process_returning(monkeypatch, RuntimeError("temporary"))
+    with pytest.raises(RuntimeError, match="^temporary$"):
+        main.lambda_handler(EVENT, CONTEXT)
+    assert len(attempt_store.objects) == 1
+
+    def boom(result, log_uris):
+        raise RuntimeError("notify failed")
+
+    monkeypatch.setattr(main, "notify_result", boom)
+    _process_returning(monkeypatch, {"backend_response": RESPONSE})
+    with pytest.raises(RuntimeError, match="^notify failed$"):
+        main.lambda_handler(EVENT, CONTEXT)
+    assert attempt_store.objects == {}
+
+
+def test_attempts_are_cleared_when_success_publish_fails(
+    sns, s3, attempt_store, monkeypatch
+):
+    _process_returning(monkeypatch, RuntimeError("temporary"))
+    with pytest.raises(RuntimeError, match="^temporary$"):
+        main.lambda_handler(EVENT, CONTEXT)
+
+    sns.error = ValueError("sns down")
+    _process_returning(monkeypatch, {"backend_response": RESPONSE})
+    assert main.lambda_handler(EVENT, CONTEXT) == {"backend_response": RESPONSE}
+    assert attempt_store.objects == {}
+
+
+def test_attempt_cleanup_failure_is_ignored(sns, s3, attempt_store, monkeypatch):
+    """이미 끝난 처리를 재시도하거나 마지막 알림을 막지 않음"""
+
+    def denied(**kwargs):
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "DeleteObject")
+
+    monkeypatch.setattr(attempt_store, "delete_object", denied)
+    _process_returning(monkeypatch, {"backend_response": RESPONSE})
+    assert main.lambda_handler(EVENT, CONTEXT) == {"backend_response": RESPONSE}
+
+    _process_returning(monkeypatch, RuntimeError("s3 down"))
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="^s3 down$"):
+            main.lambda_handler(EVENT, CONTEXT)
+    with pytest.raises(notification.NotifiedError):
+        main.lambda_handler(EVENT, CONTEXT)
+    assert [call["TopicArn"] for call in sns.published] == [SUCCESS_TOPIC, FAILURE_TOPIC]
 
 
 def test_attempt_count_failure_keeps_original_exception(

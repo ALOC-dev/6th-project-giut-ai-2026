@@ -3,6 +3,7 @@
 import asyncio
 from datetime import date, datetime
 import logging
+from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from bs4 import BeautifulSoup
@@ -22,6 +23,10 @@ ACTIVITY_LIST = (
     "https://www.contestkorea.com/sub/list.php?int_gbn=2"  # 대외활동
 )
 SCAN_LIMIT = 30  # 각 목록 앞 30개에서 새 게시물만 선택
+# 상세 페이지 파싱을 시도하는 최대 수집 횟수 (첫 수집 포함, 삭제된 글 등을 계속 재시도하지 않도록 제한)
+MAX_DETAIL_ATTEMPTS = 3
+# 수집 상태에서 파싱에 실패한 게시물을 보관하는 키 ({상세 URL: 지금까지 실패한 횟수})
+FAILED_PAGES_KEY = "failed_pages"
 FILTERS = {  # 공모전 검색 조건
     "Txt_sortkey": "a.int_sort",
     "Txt_sortword": "desc",
@@ -117,16 +122,23 @@ def _last_str_nos(state, window_start: datetime) -> dict[str, int]:
     }
 
 
+def _failed_pages(state) -> dict[str, int]:
+    """이전 수집에서 파싱에 실패해 다시 시도할 게시물 ({상세 URL: 실패 횟수})"""
+    saved = state.get(FAILED_PAGES_KEY) if isinstance(state, dict) else None
+    return dict(saved) if isinstance(saved, dict) else {}
+
+
 class ContestKoreaSource(Source):
     name = "contest_korea"
     hostnames = ("contestkorea.com",)
 
     async def collect(
         self, start: datetime, end: datetime, state
-    ) -> tuple[list[dict], dict[str, int]]:
-        """목록별 마지막 str_no 이후 게시물의 상세 페이지 파싱
+    ) -> tuple[list[dict], dict[str, Any]]:
+        """목록별 마지막 str_no 이후 게시물과 이전에 실패한 게시물의 상세 페이지 파싱
 
-        수집 상태: {목록 이름: 마지막으로 수집한 str_no}
+        수집 상태: {목록 이름: 마지막으로 수집한 str_no, FAILED_PAGES_KEY: 다시 시도할 게시물}
+        str_no는 실패한 게시물도 지나가므로 따로 보관해 MAX_DETAIL_ATTEMPTS회까지 다음 수집에서 재시도
         """
         self.collect_failures = []
         last_str_nos = _last_str_nos(state, start)
@@ -139,25 +151,42 @@ class ContestKoreaSource(Source):
                 for name in names
             )
         )
-        new_last_str_nos = {
+        new_state: dict[str, Any] = {
             name: max(
                 [last_str_nos[name], *(contest_korea_str_no(url) for url in urls)]
             )
             for name, urls in zip(names, url_lists)
         }
-        detail_urls = list(dict.fromkeys(url for urls in url_lists for url in urls))
+        previous_failures = _failed_pages(state)
+        detail_urls = list(
+            dict.fromkeys(
+                [*previous_failures, *(url for urls in url_lists for url in urls)]
+            )
+        )
 
         pages = []
+        failed_pages = {}
         for url in detail_urls:
             try:
                 page = await asyncio.to_thread(parse_contest_korea, url)
             except Exception as exc:
                 logger.exception("콘테스트코리아 상세 페이지 파싱 실패: %s", url)
-                self.collect_failures.append(f"상세 페이지 파싱 실패: {url} ({exc!r})")
+                attempts = previous_failures.get(url, 0) + 1
+                if attempts < MAX_DETAIL_ATTEMPTS:
+                    failed_pages[url] = attempts
+                    next_step = "다음 수집에서 재시도"
+                else:
+                    next_step = "재시도 중단"
+                self.collect_failures.append(
+                    f"상세 페이지 파싱 실패 {attempts}/{MAX_DETAIL_ATTEMPTS}, "
+                    f"{next_step}: {url} ({exc!r})"
+                )
                 continue
             page["source_url"] = url
             pages.append(page)
-        return pages, new_last_str_nos
+        if failed_pages:
+            new_state[FAILED_PAGES_KEY] = failed_pages
+        return pages, new_state
 
     def posted_date(self, page: dict) -> date | None:
         """str_no 앞 8자리(YYYYMMDD)가 게시일
