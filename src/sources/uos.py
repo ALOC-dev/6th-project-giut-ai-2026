@@ -20,7 +20,8 @@ logger = logging.getLogger(__name__)
 
 UOS_RSS_GENERAL = "https://www.uos.ac.kr/rss/gBoard.do"
 UOS_RSS_HAKSA = "https://www.uos.ac.kr/rss/hBoard.do"
-UOS_RSS_FEEDS = (UOS_RSS_GENERAL, UOS_RSS_HAKSA)
+# 이름은 수집 상태의 저장 키로 쓰이므로 배포 후 변경 금지
+UOS_RSS_FEEDS = {"general": UOS_RSS_GENERAL, "haksa": UOS_RSS_HAKSA}
 
 
 def _published_at(page: dict) -> datetime | None:
@@ -46,28 +47,54 @@ def _published_in_range(page: dict, start: datetime, end: datetime) -> bool:
     return published_at is not None and start <= published_at < end
 
 
+def _collect_from(state, feed_name: str, start: datetime) -> datetime:
+    """피드를 어디서부터 수집할지: 저장된 시각(그 전까지 수집 완료)과 이번 구간 시작 중 이른 쪽"""
+    saved = state.get(feed_name) if isinstance(state, dict) else None
+    try:
+        collected_until = datetime.fromisoformat(saved)
+    except (TypeError, ValueError):
+        return start
+    if collected_until.utcoffset() is None:
+        return start
+    return min(collected_until, start)
+
+
 class UosSource(Source):
     name = "uos"
     hostnames = (UOS_HOSTNAME,)
     prompts = UOS_PROMPTS
 
-    async def collect(self, start: datetime, end: datetime, state) -> tuple[list[dict], None]:
-        """[start, end) 사이에 게시된 시립대 공지 파싱 (일반/학사 공지 중복 제거)"""
+    async def collect(
+        self, start: datetime, end: datetime, state
+    ) -> tuple[list[dict], dict[str, str]]:
+        """[start, end) 사이에 게시된 시립대 공지 파싱 (일반/학사 공지 중복 제거)
+
+        수집 상태: {피드 이름: 이 시각 전까지 수집 완료 (ISO 형식)}
+        실패한 피드는 시각을 진행하지 않아 다음 수집에서 누락된 구간부터 다시 수집
+        (RSS에 남아 있는 최근 게시물만 복구 가능)
+        """
         self.collect_failures = []
         feeds = await asyncio.gather(
-            *(asyncio.to_thread(parse_uos_rss, url) for url in UOS_RSS_FEEDS),
+            *(asyncio.to_thread(parse_uos_rss, url) for url in UOS_RSS_FEEDS.values()),
             return_exceptions=True,
         )
         pages = {}
-        for feed_url, feed in zip(UOS_RSS_FEEDS, feeds):
+        new_state = {}
+        for (name, feed_url), feed in zip(UOS_RSS_FEEDS.items(), feeds):
+            collect_from = _collect_from(state, name, start)
             if isinstance(feed, Exception):
                 logger.error("시립대 RSS 파싱 실패: %s (%r)", feed_url, feed)
-                self.collect_failures.append(f"RSS 파싱 실패: {feed_url} ({feed!r})")
+                self.collect_failures.append(
+                    f"RSS 파싱 실패, 다음 수집에서 {collect_from:%Y-%m-%d %H:%M} 게시물부터 "
+                    f"재시도: {feed_url} ({feed!r})"
+                )
+                new_state[name] = collect_from.isoformat()
                 continue
+            new_state[name] = end.isoformat()
             for page in feed:
-                if _published_in_range(page, start, end):
+                if _published_in_range(page, collect_from, end):
                     pages.setdefault(page["source_url"], page)
-        return list(pages.values()), None
+        return list(pages.values()), new_state
 
     def posted_date(self, page: dict) -> date | None:
         published_at = _published_at(page)

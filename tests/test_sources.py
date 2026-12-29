@@ -1,5 +1,5 @@
 import asyncio
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import io
 import json
 from types import SimpleNamespace
@@ -303,21 +303,94 @@ def test_contest_korea_ignores_missing_or_malformed_failed_pages(state):
     assert contest_korea._failed_pages(state) == {}
 
 
-def test_uos_records_failed_feeds(monkeypatch):
-    bad_feed = uos.UOS_RSS_FEEDS[0]
+def _uos_page(name: str, published: datetime) -> dict:
+    return {"source_url": name, "published_date": f"{published:%Y-%m-%d %H:%M:%S}"}
+
+
+@pytest.fixture
+def uos_feeds(monkeypatch):
+    """피드 이름별 내용 (게시물 목록 또는 발생시킬 예외)"""
+    feeds = {"general": [], "haksa": []}
+    names = {url: name for name, url in uos.UOS_RSS_FEEDS.items()}
 
     def parse(url):
-        if url == bad_feed:
-            raise ValueError("bad rss")
-        return []
+        content = feeds[names[url]]
+        if isinstance(content, Exception):
+            raise content
+        return content
 
     monkeypatch.setattr(uos, "parse_uos_rss", parse)
-    source = uos.UosSource()
+    return feeds
 
-    assert asyncio.run(source.collect(RUN_AT, RUN_AT, None)) == ([], None)
+
+def _collect_uos(source, end, state):
+    start = end - collection.COLLECT_INTERVAL
+    pages, new_state = asyncio.run(source.collect(start, end, state))
+    return [page["source_url"] for page in pages], json.loads(json.dumps(new_state))
+
+
+def test_uos_recovers_window_of_failed_feed_in_next_collection(uos_feeds):
+    source = uos.UosSource()
+    first, second = RUN_AT, RUN_AT + collection.COLLECT_INTERVAL
+    before, during, after = (
+        first - timedelta(hours=13),
+        first - timedelta(hours=1),
+        first + timedelta(hours=1),
+    )
+    uos_feeds["general"] = ValueError("bad rss")
+    uos_feeds["haksa"] = [_uos_page("h-during", during)]
+
+    urls, state = _collect_uos(source, first, None)
+    assert urls == ["h-during"]
+    assert state == {
+        "general": (first - collection.COLLECT_INTERVAL).isoformat(),
+        "haksa": first.isoformat(),
+    }
     assert source.collect_failures == [
-        f"RSS 파싱 실패: {bad_feed} (ValueError('bad rss'))"
+        "RSS 파싱 실패, 다음 수집에서 2026-11-29 00:00 게시물부터 재시도: "
+        f"{uos.UOS_RSS_GENERAL} (ValueError('bad rss'))"
     ]
+
+    # 실패했던 피드만 누락된 구간부터 다시 수집하고, 성공한 피드는 이번 구간만 수집
+    uos_feeds["general"] = [
+        _uos_page("g-before", before),
+        _uos_page("g-during", during),
+        _uos_page("g-after", after),
+    ]
+    uos_feeds["haksa"].append(_uos_page("h-after", after))
+    urls, state = _collect_uos(source, second, state)
+    assert urls == ["g-during", "g-after", "h-after"]
+    assert state == {"general": second.isoformat(), "haksa": second.isoformat()}
+    assert source.collect_failures == []
+
+
+def test_uos_keeps_oldest_window_while_feed_keeps_failing(uos_feeds):
+    uos_feeds["general"] = ValueError("bad rss")
+    state = None
+    for i in range(3):
+        _, state = _collect_uos(
+            uos.UosSource(), RUN_AT + i * collection.COLLECT_INTERVAL, state
+        )
+    assert state["general"] == (RUN_AT - collection.COLLECT_INTERVAL).isoformat()
+
+
+@pytest.mark.parametrize(
+    "state", [None, "x", {}, {"general": 3}, {"general": "x"}, {"general": "2026-11-01"}]
+)
+def test_uos_uses_current_window_without_valid_state(uos_feeds, state):
+    """상태가 없거나 형식이 잘못됐거나 시간대가 없으면 이번 구간만 수집"""
+    uos_feeds["general"] = [
+        _uos_page("old", RUN_AT - timedelta(hours=13)),
+        _uos_page("new", RUN_AT - timedelta(hours=12)),
+    ]
+    assert _collect_uos(uos.UosSource(), RUN_AT, state)[0] == ["new"]
+
+
+def test_uos_rerun_of_past_window_ignores_newer_state(uos_feeds):
+    """과거 구간을 수동으로 다시 실행하면 저장된 시각이 더 늦어도 그 구간을 수집"""
+    uos_feeds["general"] = [_uos_page("a", RUN_AT - timedelta(hours=1))]
+    state = {"general": (RUN_AT + timedelta(days=1)).isoformat()}
+    assert _collect_uos(uos.UosSource(), RUN_AT, state)[0] == ["a"]
 
 
 def test_run_scheduled_collection_reports_page_failures(monkeypatch, fake_env):

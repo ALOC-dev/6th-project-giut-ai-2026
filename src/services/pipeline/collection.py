@@ -59,7 +59,7 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
 
     run_at: 이번 수집 예정 시각 (EventBridge Scheduler의 scheduled-time, 시간대 포함)
     각 사이트는 [run_at - COLLECT_INTERVAL, run_at) 구간 또는 저장된 수집 상태를 기준으로 수집
-    (예: 시립대는 게시 시각 구간, 콘테스트코리아는 목록별 마지막 str_no 이후)
+    (예: 시립대는 피드별 마지막 수집 시각 이후, 콘테스트코리아는 목록별 마지막 str_no 이후)
 
     S3 컨텍스트 문서({prefix}/{end(KST) YYYYMMDDTHHMM}.json) 구성:
         window_start, window_end: 수집 구간
