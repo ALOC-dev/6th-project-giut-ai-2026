@@ -70,11 +70,12 @@ def lambda_handler(event: dict, lambda_context) -> dict:
             # 이미 알렸으므로 on-failure destination 메일은 구독 필터에서 걸러지도록 표시
             raise NotifiedError(f"{type(exc).__name__}: {exc}") from exc
         raise
-    notify_result(result, take_saved_log_uris())
     request_id = getattr(lambda_context, "aws_request_id", None)
     if request_id and not is_api_gateway_event(event):
         # 앞선 시도가 실패했다가 재시도로 성공한 경우 남은 실패 횟수 정리
+        # (알림 발행이 실패하거나 제한시간에 걸려도 횟수가 남지 않도록 알림보다 먼저 삭제)
         clear_failed_attempts(request_id)
+    notify_result(result, take_saved_log_uris())
     return result
 
 

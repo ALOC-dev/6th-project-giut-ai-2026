@@ -398,6 +398,38 @@ def test_recovered_retry_sends_only_success(sns, s3, attempt_store, monkeypatch)
     assert attempt_store.objects == {}
 
 
+def test_attempts_are_cleared_even_if_result_notification_fails(
+    sns, s3, attempt_store, monkeypatch
+):
+    """처리에 성공했으면 알림이 예외로 끝나도 이전 실패 횟수가 남지 않음"""
+    _process_returning(monkeypatch, RuntimeError("temporary"))
+    with pytest.raises(RuntimeError, match="^temporary$"):
+        main.lambda_handler(EVENT, CONTEXT)
+    assert len(attempt_store.objects) == 1
+
+    def boom(result, log_uris):
+        raise RuntimeError("notify failed")
+
+    monkeypatch.setattr(main, "notify_result", boom)
+    _process_returning(monkeypatch, {"backend_response": RESPONSE})
+    with pytest.raises(RuntimeError, match="^notify failed$"):
+        main.lambda_handler(EVENT, CONTEXT)
+    assert attempt_store.objects == {}
+
+
+def test_attempts_are_cleared_when_success_publish_fails(
+    sns, s3, attempt_store, monkeypatch
+):
+    _process_returning(monkeypatch, RuntimeError("temporary"))
+    with pytest.raises(RuntimeError, match="^temporary$"):
+        main.lambda_handler(EVENT, CONTEXT)
+
+    sns.error = ValueError("sns down")
+    _process_returning(monkeypatch, {"backend_response": RESPONSE})
+    assert main.lambda_handler(EVENT, CONTEXT) == {"backend_response": RESPONSE}
+    assert attempt_store.objects == {}
+
+
 def test_attempt_cleanup_failure_is_ignored(sns, s3, attempt_store, monkeypatch):
     """이미 끝난 처리를 재시도하거나 마지막 알림을 막지 않음"""
 

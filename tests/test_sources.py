@@ -345,6 +345,7 @@ def test_uos_recovers_window_of_failed_feed_in_next_collection(uos_feeds):
     assert state == {
         "general": (first - collection.COLLECT_INTERVAL).isoformat(),
         "haksa": first.isoformat(),
+        "collected": {"h-during": during.isoformat()},
     }
     assert source.collect_failures == [
         "RSS 파싱 실패, 다음 수집에서 2026-11-29 00:00 게시물부터 재시도: "
@@ -374,8 +375,39 @@ def test_uos_keeps_oldest_window_while_feed_keeps_failing(uos_feeds):
     assert state["general"] == (RUN_AT - collection.COLLECT_INTERVAL).isoformat()
 
 
+def test_uos_does_not_recollect_page_already_collected_from_other_feed(uos_feeds):
+    """두 피드에 같은 URL이 있을 때, 실패했던 피드를 다시 수집해도 중복으로 수집하지 않음"""
+    source = uos.UosSource()
+    published = RUN_AT - timedelta(hours=1)
+    shared = _uos_page("shared", published)
+    uos_feeds["general"] = ValueError("bad rss")
+    uos_feeds["haksa"] = [shared]
+    urls, state = _collect_uos(source, RUN_AT, None)
+    assert urls == ["shared"]
+
+    # general이 한 번 더 실패해도 이미 수집한 게시물을 계속 기억
+    uos_feeds["haksa"] = []
+    second = RUN_AT + collection.COLLECT_INTERVAL
+    urls, state = _collect_uos(source, second, state)
+    assert urls == [] and state["collected"] == {"shared": published.isoformat()}
+
+    # general이 복구되면 빠졌던 게시물만 수집하고, 더 필요 없는 기록은 삭제
+    uos_feeds["general"] = [shared, _uos_page("missed", published)]
+    third = second + collection.COLLECT_INTERVAL
+    urls, state = _collect_uos(source, third, state)
+    assert urls == ["missed"]
+    assert state == {"general": third.isoformat(), "haksa": third.isoformat()}
+
+
+def test_uos_same_url_in_both_feeds_is_collected_once(uos_feeds):
+    page = _uos_page("shared", RUN_AT - timedelta(hours=1))
+    uos_feeds["general"] = uos_feeds["haksa"] = [page]
+    urls, state = _collect_uos(uos.UosSource(), RUN_AT, None)
+    assert urls == ["shared"] and "collected" not in state
+
+
 @pytest.mark.parametrize(
-    "state", [None, "x", {}, {"general": 3}, {"general": "x"}, {"general": "2026-11-01"}]
+    "state", [None, "x", {}, {"collected": ["old"]}, {"general": 3}, {"general": "x"}, {"general": "2026-11-01"}]
 )
 def test_uos_uses_current_window_without_valid_state(uos_feeds, state):
     """상태가 없거나 형식이 잘못됐거나 시간대가 없으면 이번 구간만 수집"""
