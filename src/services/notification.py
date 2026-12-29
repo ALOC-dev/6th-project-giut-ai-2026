@@ -1,6 +1,6 @@
 """처리 결과(백엔드 응답)와 실패를 읽기 좋게 포맷팅해 SNS(→ 이메일)로 알림
 
-- SNS_ON_SUCCESS_ARN: 백엔드가 정상 응답한 실행
+- SNS_ON_SUCCESS_ARN: 백엔드가 정상 응답한 실행, 새 게시물이 없는 정기 수집
 - SNS_ON_FAILURE_ARN: 예외로 끝난 실행, 백엔드가 4xx/5xx로 응답한 실행
 
 Lambda destination은 반환값을 한 줄 JSON으로 직렬화해 포맷을 지정할 수 없으므로 직접 발행
@@ -125,13 +125,32 @@ def _publish_response(backend_response: dict, log_uris: list[str]) -> bool:
     )
 
 
+def _notify_collection(result: dict, log_uris: list[str]) -> None:
+    """정기 수집에서 새 게시물이 없으면 성공으로 알림"""
+    if result.get("collected") == 0:
+        _publish(
+            "SNS_ON_SUCCESS_ARN",
+            "[giut-ai] Success: no pages to send",
+            _to_json(
+                {
+                    "message": "새로 수집된 게시물이 없어 보낼 페이지가 없습니다.",
+                    "collected_count": 0,
+                    "log_files": log_uris,
+                }
+            ),
+        )
+
+
 def notify_result(result: dict | None, log_uris: list[str]) -> None:
-    """예외 없이 끝난 실행의 백엔드 응답을 알림 (백엔드로 전송하지 않은 실행은 알리지 않음)
+    """예외 없이 끝난 실행의 백엔드 응답을 알림
+
+    백엔드로 전송하지 않은 실행은 새 게시물이 없는 정기 수집만 알림
 
     백엔드가 요청을 거부한 응답(400, 422 등)은 재시도하지 않으려고 정상 반환된 것이므로 실패로 알림
     발행 실패는 로그만 남김 (예외를 전파하면 이미 끝난 처리를 Lambda가 재시도함)
     """
     try:
+        _notify_collection(result or {}, log_uris)
         backend_response = _processed_result(result).get("backend_response")
         if backend_response is not None:
             _publish_response(backend_response, log_uris)

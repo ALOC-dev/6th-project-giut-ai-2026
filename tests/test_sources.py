@@ -226,6 +226,15 @@ def test_run_scheduled_collection_skips_failed_source(monkeypatch, fake_env):
     assert [line["custom_id"] for line in fake_env.lines] == ["ok-0"]
 
 
+def test_run_scheduled_collection_without_pages(monkeypatch, fake_env):
+    _use_sources(monkeypatch, FakeSource("site"))
+
+    result = asyncio.run(collection.run_scheduled_collection(RUN_AT))
+
+    assert result["collected"] == 0
+    assert result["batch_id"] is None and fake_env.batches == []
+
+
 # ---------- 연도 없는 날짜의 기준일(게시일) ----------
 
 

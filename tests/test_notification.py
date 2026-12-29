@@ -579,6 +579,31 @@ def test_schedule_failure_is_notified_only_on_last_attempt(
     assert [call["TopicArn"] for call in sns.published] == [FAILURE_TOPIC]
 
 
+def _collected(collected: int, batch_id=None) -> dict:
+    return {"batch_id": batch_id, "collected": collected, "processed": None}
+
+
+def test_no_collected_pages_is_notified_as_success(sns, s3, monkeypatch):
+    _collection_returning(monkeypatch, _collected(0))
+
+    main.lambda_handler(SCHEDULE_EVENT, CONTEXT)
+
+    (call,) = sns.published
+    assert call["TopicArn"] == SUCCESS_TOPIC
+    assert call["Subject"] == "[giut-ai] Success: no pages to send"
+    assert _message_json(call["Message"]) == {
+        "message": "새로 수집된 게시물이 없어 보낼 페이지가 없습니다.",
+        "collected_count": 0,
+        "log_files": [],
+    }
+
+
+def test_collected_pages_are_not_notified(sns, s3, monkeypatch):
+    _collection_returning(monkeypatch, _collected(3, "batch_1"))
+    main.lambda_handler(SCHEDULE_EVENT, CONTEXT)
+    assert sns.published == []
+
+
 # ---------- 저장된 로그 위치 ----------
 
 

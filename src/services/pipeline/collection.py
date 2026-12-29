@@ -73,6 +73,7 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
             backend_response(백엔드 응답 status_code·body), unsent_competitions(백엔드가 거부해 수동 재전송이 필요한 목록)
 
     반환값: batch_id, input_file_id, context_s3_key, source_states,
+        collected(수집한 페이지 수),
         processed(텍스트 요청 없이 바로 결과 처리한 경우 그 결과, 아니면 None)
     """
     if run_at.utcoffset() is None:
@@ -149,5 +150,6 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
         "input_file_id": batch_doc["input_file_id"],
         "context_s3_key": context_s3_key,
         "source_states": new_states,
+        "collected": len(pages),
         "processed": processed,
     }
