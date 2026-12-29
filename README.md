@@ -149,6 +149,8 @@ python -m pip install -r src/requirements.txt pytest
 | `COLLECTOR_STATE_S3_KEY`                    |      | 수집 상태 객체 키 (기본값: `collector_state.json`)   |
 | `LOG_S3_BUCKET`                             |      | 로그 버킷 (기본값: `BATCH_CONTEXT_S3_BUCKET`과 동일) |
 | `LOG_S3_PREFIX`                             |      | 로그 경로 (기본값: `logs`)                           |
+| `SNS_ON_SUCCESS_ARN`                        |      | 성공 알림을 보낼 SNS 토픽 (없으면 알림 생략)         |
+| `SNS_ON_FAILURE_ARN`                        |      | 실패 알림을 보낼 SNS 토픽 (없으면 알림 생략)         |
 
 `웹훅`으로 표시한 값이 없어도 배치는 제출되지만, 완료 웹훅을 받아 결과를 처리할 수 없습니다.
 
@@ -181,11 +183,21 @@ python scripts/build_lambda.py
 워크플로는 Lambda 코드만 업데이트합니다. 아래 목록은 AWS에서 별도로 설정할 리소스입니다.
 
 - **Lambda:** Python 3.13 런타임, x86_64 아키텍처, 핸들러 `main.lambda_handler`
-- **Lambda 실행 역할:** 자기 자신에 대한 `lambda:InvokeFunction`, 사용하는 버킷에 대한 `s3:GetObject`·`s3:PutObject`·`s3:DeleteObject`·`s3:ListBucket`
+- **Lambda 실행 역할:** 자기 자신에 대한 `lambda:InvokeFunction`, 사용하는 버킷에 대한 `s3:GetObject`·`s3:PutObject`·`s3:DeleteObject`·`s3:ListBucket`, 알림 토픽 두 개에 대한 `sns:Publish`
 - **배포용 액세스 키:** GitHub Actions가 사용하는 키. 대상 함수에 대한 `lambda:UpdateFunctionCode`·`lambda:GetFunctionConfiguration` 권한이 필요합니다.
 - **EventBridge:** 한국 시간 00시와 12시에 호출. EventBridge Scheduler를 사용하면 대상 입력을 `{"scheduled_time": "<aws.scheduler.scheduled-time>"}`로 지정합니다.
 - **API Gateway:** `POST /webhook/openai/text`와 `POST /webhook/openai/images`를 Lambda 프록시 통합으로 연결
-- **비동기 호출 대상:** 성공 시 백엔드 응답이 담긴 처리 결과를, 실패 시 이벤트를 SNS로 전달하도록 설정
+- **SNS:** 성공·실패 알림을 받을 토픽. ARN을 `SNS_ON_SUCCESS_ARN`과 `SNS_ON_FAILURE_ARN`에 설정합니다. 백엔드가 4xx/5xx로 응답한 경우도 실패로 알립니다. 실패 알림은 Lambda가 재시도할 때마다 발송됩니다.
+- **비동기 호출 대상:** 실패 시 대상만 `SNS_ON_FAILURE_ARN`과 같은 토픽으로 설정합니다. import 오류, 제한시간 초과, 메모리 부족처럼 코드에서 알릴 수 없는 실패를 받기 위한 것입니다. 성공 시 대상은 설정하지 않습니다.
+- **실패 토픽의 구독 필터:** 코드에서 이미 알린 실패가 중복으로 오지 않도록, 구독의 필터 정책 범위를 메시지 본문(`MessageBody`)으로 하고 아래 정책을 설정합니다.
+
+  ```json
+  {
+    "responsePayload": {
+      "errorType": [{ "anything-but": ["NotifiedError"] }, { "exists": false }]
+    }
+  }
+  ```
 
 ### OpenAI 웹훅 등록
 

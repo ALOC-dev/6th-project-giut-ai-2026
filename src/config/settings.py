@@ -31,6 +31,10 @@ class Settings:
     X_AI_API_KEY = os.getenv("X_AI_API_KEY")
     COMPETITIONS_API_URL = os.getenv("COMPETITIONS_API_URL")
 
+    # 처리 성공·실패 알림을 발행할 SNS 토픽 (없으면 알림만 생략)
+    SNS_ON_SUCCESS_ARN = os.getenv("SNS_ON_SUCCESS_ARN")
+    SNS_ON_FAILURE_ARN = os.getenv("SNS_ON_FAILURE_ARN")
+
     # 배치 완료 웹훅을 받을 API Gateway 주소 ({주소}/webhook/openai/text, /images)
     LAMBDA_API_GATEWAY_URL = os.getenv("LAMBDA_API_GATEWAY_URL")
     # 웹훅 엔드포인트별 서명 시크릿 (OpenAI 대시보드에서 엔드포인트마다 발급됨)
