@@ -15,7 +15,7 @@ from services.batch.request_lines import text_request_line
 from services.pipeline.text_stage import process_text_batch_results
 from sources import SOURCES
 from storage.batch_context import save_batch_context, text_batch_context_key
-from storage.collector_state import load_collector_state
+from storage.collector_state import load_collector_state, save_collector_state
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +150,10 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
         # 배치가 없으면 웹훅이 오지 않으므로 파서 값만으로 바로 결과 처리
         # (현재는 summary를 항상 요청하므로 발생하지 않지만, 처리 누락·수집 상태 정체 방지용)
         processed = await process_text_batch_results([], context_s3_key)
+    elif not pages and new_states:
+        # 결과 처리 단계가 실행되지 않으므로 여기서 저장 (파싱에 실패한 게시물의 재시도 횟수 유지)
+        # 페이지가 있는데 요청 생성에 모두 실패했으면 저장하지 않아 다음 수집에서 다시 시도
+        await asyncio.to_thread(save_collector_state, new_states)
 
     return {
         "batch_id": batch_doc["batch_id"],

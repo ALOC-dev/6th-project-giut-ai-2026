@@ -20,6 +20,7 @@ from api.webhook import handle_webhook, is_api_gateway_event
 from config.settings import PIPELINE_REQUIRED_SETTINGS, settings
 from services.notification import NotifiedError, notify_error, notify_result
 from services.pipeline.collection import run_scheduled_collection
+from storage.failed_attempts import clear_failed_attempts
 from storage.log_store import flush_logs, take_saved_log_uris
 
 # Lambda 런타임이 루트 로거에 핸들러를 달아 두므로 레벨만 지정
@@ -70,6 +71,10 @@ def lambda_handler(event: dict, lambda_context) -> dict:
             raise NotifiedError(f"{type(exc).__name__}: {exc}") from exc
         raise
     notify_result(result, take_saved_log_uris())
+    request_id = getattr(lambda_context, "aws_request_id", None)
+    if request_id and not is_api_gateway_event(event):
+        # 앞선 시도가 실패했다가 재시도로 성공한 경우 남은 실패 횟수 정리
+        clear_failed_attempts(request_id)
     return result
 
 

@@ -23,7 +23,7 @@ from botocore.config import Config
 from config.settings import settings
 from services.backend_client import BackendResponseError
 from services.pipeline.finalize import summarize_response
-from storage.failed_attempts import record_failed_attempt
+from storage.failed_attempts import clear_failed_attempts, record_failed_attempt
 
 logger = logging.getLogger(__name__)
 
@@ -234,7 +234,10 @@ def _is_last_attempt(lambda_context) -> bool:
         return False
     attempt = record_failed_attempt(request_id)
     logger.info("실패 횟수 %d/%d: %s", attempt, MAX_INVOKE_ATTEMPTS, request_id)
-    return attempt >= MAX_INVOKE_ATTEMPTS
+    if attempt < MAX_INVOKE_ATTEMPTS:
+        return False
+    clear_failed_attempts(request_id)
+    return True
 
 
 def notify_error(

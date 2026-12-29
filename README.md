@@ -214,7 +214,7 @@ python scripts/build_lambda.py
 | `batch_contexts/{YYYYMMDDTHHMM}_image.json`     | 이미지 배치의 게시물 정보와 처리 상태        |
 | `batch_contexts/{YYYYMMDDTHHMM}_image_b64.json` | base64 재시도 배치의 게시물 정보와 처리 상태 |
 | `batch_contexts/*.lock`                         | 처리 중인 배치의 잠금                        |
-| `batch_contexts/failed_attempts/{요청 ID}.json` | 실패한 Lambda 실행의 시도 횟수               |
+| `batch_contexts/failed_attempts/{요청 ID}.json` | 재시도 중인 실행의 실패 횟수 (끝나면 삭제)   |
 | `logs/gpt_usage/{YYYY-MM-DD}/`                  | 요청별 토큰 사용량                           |
 | `logs/backend_requests/{YYYY-MM-DD}/`           | 백엔드 요청 본문과 응답                      |
 
