@@ -53,6 +53,7 @@ class UosSource(Source):
 
     async def collect(self, start: datetime, end: datetime, state) -> tuple[list[dict], None]:
         """[start, end) 사이에 게시된 시립대 공지 파싱 (일반/학사 공지 중복 제거)"""
+        self.collect_failures = []
         feeds = await asyncio.gather(
             *(asyncio.to_thread(parse_uos_rss, url) for url in UOS_RSS_FEEDS),
             return_exceptions=True,
@@ -61,6 +62,7 @@ class UosSource(Source):
         for feed_url, feed in zip(UOS_RSS_FEEDS, feeds):
             if isinstance(feed, Exception):
                 logger.error("시립대 RSS 파싱 실패: %s (%r)", feed_url, feed)
+                self.collect_failures.append(f"RSS 파싱 실패: {feed_url} ({feed!r})")
                 continue
             for page in feed:
                 if _published_in_range(page, start, end):

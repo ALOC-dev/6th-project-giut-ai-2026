@@ -119,7 +119,7 @@ def _message_json(message: str) -> dict:
 
 
 def test_handler_publishes_response_with_log_files(sns, s3, monkeypatch):
-    result = {"total": 3, "backend_response": RESPONSE, "context_s3_key": "ctx.json"}
+    result = {"total": 4, "sent": 2, "rejected": 0, "failed": 1, "backend_response": RESPONSE}
     _process_returning(monkeypatch, result)
     log_store._saved_uris.append("s3://log-bucket/previous-run.json")
 
@@ -127,12 +127,14 @@ def test_handler_publishes_response_with_log_files(sns, s3, monkeypatch):
 
     (call,) = sns.published
     assert call["TopicArn"] == SUCCESS_TOPIC
-    assert call["Subject"] == "[giut-ai] Success: backend response 201"
+    assert call["Subject"] == "[giut-ai] Success: backend response 201 (success 2, failed 1)"
     # 핸들러 끝에서 저장되는 GPT 사용량 로그까지 포함하고, 이전 실행의 로그는 제외
     backend_key, usage_key = s3.keys
     assert "/backend_requests/" in backend_key and "/gpt_usage/" in usage_key
     assert call["Message"] == (
         "{\n"
+        '\t"success_count": 2,\n'
+        '\t"failed_count": 1,\n'
         '\t"status_code": 201,\n'
         '\t"body": {\n'
         '\t\t"message": "등록됨",\n'
@@ -204,15 +206,18 @@ def _backend_reply(monkeypatch, status_code: int, content: bytes):
 def test_rejected_response_goes_to_failure_topic(sns, s3, monkeypatch):
     """백엔드 4xx 거부는 정상 반환되지만 실패로 알림"""
     rejected = {"status_code": 422, "body": {"message": "잘못된 요청"}}
-    result = {"backend_response": rejected, "context_s3_key": "ctx.json"}
+    result = {"sent": 0, "rejected": 2, "failed": 1, "backend_response": rejected}
     _process_returning(monkeypatch, result)
 
     assert main.lambda_handler(EVENT, CONTEXT) == result
 
     (call,) = sns.published
     assert call["TopicArn"] == FAILURE_TOPIC
-    assert call["Subject"] == "[giut-ai] Failure: backend response 422"
+    # 백엔드가 거부한 2건 + 처리하지 못한 1건
+    assert call["Subject"] == "[giut-ai] Failure: backend response 422 (success 0, failed 3)"
     assert _message_json(call["Message"]) == {
+        "success_count": 0,
+        "failed_count": 3,
         **rejected,
         "log_files": [f"s3://log-bucket/{key}" for key in s3.keys],
     }
@@ -519,11 +524,11 @@ def _collection_returning(monkeypatch, result):
 @pytest.mark.parametrize(
     "backend_response, topic, subject",
     [
-        (RESPONSE, SUCCESS_TOPIC, "[giut-ai] Success: backend response 201"),
+        (RESPONSE, SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 1, failed 0)"),
         (
             {"status_code": 422, "body": {"message": "잘못된 요청"}},
             FAILURE_TOPIC,
-            "[giut-ai] Failure: backend response 422",
+            "[giut-ai] Failure: backend response 422 (success 0, failed 1)",
         ),
     ],
 )
@@ -531,14 +536,26 @@ def test_schedule_notifies_response_processed_immediately(
     sns, s3, monkeypatch, backend_response, topic, subject
 ):
     """텍스트 요청이 없어 수집에서 바로 백엔드로 전송한 경우"""
-    result = {"batch_id": None, "processed": {"backend_response": backend_response}}
+    rejected = int(topic == FAILURE_TOPIC)
+    processed = {
+        "sent": 1 - rejected,
+        "rejected": rejected,
+        "failed": 0,
+        "backend_response": backend_response,
+    }
+    result = {"batch_id": None, "processed": processed}
     _collection_returning(monkeypatch, result)
 
     assert main.lambda_handler(SCHEDULE_EVENT, CONTEXT) == result
 
     (call,) = sns.published
     assert (call["TopicArn"], call["Subject"]) == (topic, subject)
-    assert _message_json(call["Message"]) == {**backend_response, "log_files": []}
+    assert _message_json(call["Message"]) == {
+        "success_count": 1 - rejected,
+        "failed_count": rejected,
+        **backend_response,
+        "log_files": [],
+    }
 
 
 def test_schedule_submitting_batch_is_not_notified(sns, s3, monkeypatch):
@@ -579,12 +596,17 @@ def test_schedule_failure_is_notified_only_on_last_attempt(
     assert [call["TopicArn"] for call in sns.published] == [FAILURE_TOPIC]
 
 
-def _collected(collected: int, batch_id=None) -> dict:
-    return {"batch_id": batch_id, "collected": collected, "processed": None}
+def _collected(collected: int, failures: list[str], batch_id=None) -> dict:
+    return {
+        "batch_id": batch_id,
+        "collected": collected,
+        "collect_failures": failures,
+        "processed": None,
+    }
 
 
 def test_no_collected_pages_is_notified_as_success(sns, s3, monkeypatch):
-    _collection_returning(monkeypatch, _collected(0))
+    _collection_returning(monkeypatch, _collected(0, []))
 
     main.lambda_handler(SCHEDULE_EVENT, CONTEXT)
 
@@ -598,9 +620,112 @@ def test_no_collected_pages_is_notified_as_success(sns, s3, monkeypatch):
     }
 
 
-def test_collected_pages_are_not_notified(sns, s3, monkeypatch):
-    _collection_returning(monkeypatch, _collected(3, "batch_1"))
+@pytest.mark.parametrize("collected, batch_id", [(0, None), (3, "batch_1")])
+def test_collection_failures_go_to_failure_topic(
+    sns, s3, monkeypatch, collected, batch_id
+):
+    """수집에 실패해 0건인 경우를 '보낼 페이지 없음' 성공으로 알리지 않음"""
+    failures = ["uos: RSS 파싱 실패", "x" * 1_000]
+    _collection_returning(monkeypatch, _collected(collected, failures, batch_id))
+
     main.lambda_handler(SCHEDULE_EVENT, CONTEXT)
+
+    (call,) = sns.published
+    assert call["TopicArn"] == FAILURE_TOPIC
+    assert call["Subject"] == "[giut-ai] Failure: collection (failed 2)"
+    message = _message_json(call["Message"])
+    assert message["failed_count"] == 2
+    assert message["failures"] == [failures[0], "x" * notification.MAX_FAILURE_CHARS]
+
+
+def test_collected_pages_without_failure_are_not_notified(sns, s3, monkeypatch):
+    _collection_returning(monkeypatch, _collected(3, [], "batch_1"))
+    main.lambda_handler(SCHEDULE_EVENT, CONTEXT)
+    assert sns.published == []
+
+
+# ---------- 처리하지 못한 게시물은 백엔드 응답과 별도로 알림 ----------
+
+FAILURES = ["https://a (ValueError: bad)", "https://b (BatchResponseError: 응답 없음)"]
+
+
+@pytest.mark.parametrize(
+    "result, subject, text",
+    [
+        (
+            {"sent": 0, "rejected": 0, "failed": 2, "backend_response": None},
+            "[giut-ai] Failure: extraction (failed 2)",
+            "처리하지 못한 게시물입니다",
+        ),
+        (
+            {"abandoned": "batch_1", "status": "expired"},
+            "[giut-ai] Failure: batch abandoned (failed 2)",
+            "배치 batch_1, 상태 expired",
+        ),
+    ],
+)
+def test_failed_pages_without_backend_response(sns, s3, monkeypatch, result, subject, text):
+    _process_returning(
+        monkeypatch, {**result, "failures": FAILURES, "context_s3_key": "ctx.json"}
+    )
+
+    main.lambda_handler(EVENT, CONTEXT)
+
+    (call,) = sns.published
+    assert (call["TopicArn"], call["Subject"]) == (FAILURE_TOPIC, subject)
+    message = _message_json(call["Message"])
+    assert text in message.pop("message")
+    assert message == {
+        "failed_count": 2,
+        "failures": FAILURES,
+        "context_s3_key": "ctx.json",
+        "log_files": [f"s3://log-bucket/{key}" for key in s3.keys],
+    }
+
+
+PARTIAL_RESULT = {
+    "sent": 3,
+    "rejected": 0,
+    "failed": 2,
+    "failures": FAILURES,
+    "backend_response": RESPONSE,
+}
+
+
+def test_partial_failure_sends_success_and_failed_pages_separately(
+    sns, s3, monkeypatch
+):
+    _process_returning(monkeypatch, PARTIAL_RESULT)
+
+    main.lambda_handler(EVENT, CONTEXT)
+
+    assert [(call["TopicArn"], call["Subject"]) for call in sns.published] == [
+        (SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 3, failed 2)"),
+        (FAILURE_TOPIC, "[giut-ai] Failure: extraction (failed 2)"),
+    ]
+    success, failure = (_message_json(call["Message"]) for call in sns.published)
+    assert success["body"] == RESPONSE["body"] and "failures" not in success
+    assert failure["failures"] == FAILURES and "body" not in failure
+
+
+def test_failed_pages_are_notified_even_if_response_publish_fails(sns, monkeypatch):
+    publish = sns.publish
+
+    def fail_success_topic(**kwargs):
+        if kwargs["TopicArn"] == SUCCESS_TOPIC:
+            raise RuntimeError("sns down")
+        publish(**kwargs)
+
+    monkeypatch.setattr(sns, "publish", fail_success_topic)
+    notification.notify_result(PARTIAL_RESULT, [])
+    assert [call["TopicArn"] for call in sns.published] == [FAILURE_TOPIC]
+
+
+def test_all_filtered_pages_are_not_notified(sns):
+    """모두 필터링되었거나 이미지 단계로 넘어간 경우는 실패가 아님"""
+    notification.notify_result(
+        {"sent": 0, "rejected": 0, "failed": 0, "backend_response": None}, []
+    )
     assert sns.published == []
 
 

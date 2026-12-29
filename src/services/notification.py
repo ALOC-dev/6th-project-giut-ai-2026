@@ -1,7 +1,8 @@
 """처리 결과(백엔드 응답)와 실패를 읽기 좋게 포맷팅해 SNS(→ 이메일)로 알림
 
 - SNS_ON_SUCCESS_ARN: 백엔드가 정상 응답한 실행, 새 게시물이 없는 정기 수집
-- SNS_ON_FAILURE_ARN: 예외로 끝난 실행, 백엔드가 4xx/5xx로 응답한 실행
+- SNS_ON_FAILURE_ARN: 예외로 끝난 실행, 백엔드가 4xx/5xx로 응답한 실행,
+  수집·추출에 실패한 게시물 (나머지 게시물의 백엔드 전송 결과와 별도로 발행)
 
 Lambda destination은 반환값을 한 줄 JSON으로 직렬화해 포맷을 지정할 수 없으므로 직접 발행
 코드에서 알릴 수 없는 실패(import 오류, 제한시간 초과 등)는 on-failure destination이 같은 실패 토픽으로 전달
@@ -31,6 +32,7 @@ MAX_INVOKE_ATTEMPTS = 3
 SNS_MAX_MESSAGE_BYTES = 256 * 1024
 MAX_SUBJECT_CHARS = 99  # SNS 제목은 100자 미만
 MAX_ERROR_MESSAGE_CHARS = 2_000
+MAX_FAILURE_CHARS = 500  # 수집 실패 내용 한 건의 최대 길이
 MAX_STACK_FRAMES = 20  # 예외가 발생한 쪽부터 담을 호출 스택 수
 
 _sns_client = boto3.client(
@@ -42,12 +44,6 @@ _sns_client = boto3.client(
 
 class NotifiedError(RuntimeError):
     """실패 알림을 이미 발행한 예외 (이름이 구독 필터 정책에 쓰이므로 바꾸면 필터도 함께 수정)"""
-
-
-def _processed_result(result: dict | None) -> dict:
-    """배치 처리 결과를 꺼냄 (정기 수집에서 바로 처리한 결과는 processed 안에 있음)"""
-    result = result or {}
-    return result.get("processed") or result
 
 
 def _to_json(content: dict) -> str:
@@ -63,9 +59,12 @@ def _to_json(content: dict) -> str:
     return text
 
 
-def format_response(backend_response: dict, log_uris: list[str]) -> str:
-    """백엔드 응답(status_code, body)에 로그 파일 위치(log_files)를 더한 JSON"""
-    return _to_json({**backend_response, "log_files": log_uris})
+def format_response(
+    backend_response: dict, log_uris: list[str], counts: dict[str, int] | None = None
+) -> str:
+    """백엔드 응답(status_code, body)에 처리 건수(counts)와 로그 파일 위치(log_files)를 더한 JSON"""
+    # 본문이 길어도 건수가 먼저 보이도록 앞에 둠
+    return _to_json({**(counts or {}), **backend_response, "log_files": log_uris})
 
 
 def format_error(
@@ -114,20 +113,52 @@ def _publish(topic_setting: str, subject: str, message: str) -> bool:
     return True
 
 
-def _publish_response(backend_response: dict, log_uris: list[str]) -> bool:
+def _publish_response(
+    backend_response: dict, log_uris: list[str], counts: dict[str, int] | None = None
+) -> bool:
     """백엔드 응답을 상태 코드에 맞는 토픽으로 발행 (4xx/5xx는 실패)"""
     status_code = backend_response["status_code"]
     failed = status_code >= 400
+    subject = f"[giut-ai] {'Failure' if failed else 'Success'}: backend response {status_code}"
+    if counts:
+        subject += f" (success {counts['success_count']}, failed {counts['failed_count']})"
     return _publish(
         "SNS_ON_FAILURE_ARN" if failed else "SNS_ON_SUCCESS_ARN",
-        f"[giut-ai] {'Failure' if failed else 'Success'}: backend response {status_code}",
-        format_response(backend_response, log_uris),
+        subject,
+        format_response(backend_response, log_uris, counts),
+    )
+
+
+def _publish_failures(
+    subject: str, message: str, failures: list[str], log_uris: list[str], **details
+) -> None:
+    """처리하지 못한 페이지 목록을 실패로 발행"""
+    _publish(
+        "SNS_ON_FAILURE_ARN",
+        f"[giut-ai] Failure: {subject} (failed {len(failures)})",
+        _to_json(
+            {
+                "message": message,
+                "failed_count": len(failures),
+                "failures": [text[:MAX_FAILURE_CHARS] for text in failures],
+                **details,
+                "log_files": log_uris,
+            }
+        ),
     )
 
 
 def _notify_collection(result: dict, log_uris: list[str]) -> None:
-    """정기 수집에서 새 게시물이 없으면 성공으로 알림"""
-    if result.get("collected") == 0:
+    """정기 수집에서 실패한 사이트·게시물만 실패로 알림. 실패 없이 새 게시물이 없으면 성공으로 알림"""
+    failures = result.get("collect_failures")
+    if failures:
+        _publish_failures(
+            "collection",
+            "수집하지 못한 사이트 또는 게시물입니다. (정상 수집된 게시물은 계속 처리됩니다)",
+            failures,
+            log_uris,
+        )
+    elif result.get("collected") == 0:
         _publish(
             "SNS_ON_SUCCESS_ARN",
             "[giut-ai] Success: no pages to send",
@@ -141,21 +172,58 @@ def _notify_collection(result: dict, log_uris: list[str]) -> None:
         )
 
 
+def _notify_backend_response(result: dict, log_uris: list[str]) -> None:
+    """백엔드로 전송한 게시물의 결과를 응답 상태 코드에 따라 성공 또는 실패로 알림"""
+    backend_response = result.get("backend_response")
+    if backend_response is not None:
+        counts = {
+            "success_count": result.get("sent", 0),
+            "failed_count": result.get("failed", 0) + result.get("rejected", 0),
+        }
+        _publish_response(backend_response, log_uris, counts)
+
+
+def _notify_failed_pages(result: dict, log_uris: list[str]) -> None:
+    """배치 결과 처리에서 실패한 페이지를 백엔드 응답과 별도로 실패로 알림"""
+    if result.get("abandoned"):
+        subject = "batch abandoned"
+        message = (
+            "텍스트 배치가 재제출 후에도 완료되지 못해 처리를 포기한 게시물입니다. "
+            f"(배치 {result['abandoned']}, 상태 {result['status']})"
+        )
+    elif result.get("failures"):
+        subject = "extraction"
+        message = "처리하지 못한 게시물입니다. (나머지 게시물의 전송 결과는 별도로 알립니다)"
+    else:
+        return
+    _publish_failures(
+        subject,
+        message,
+        result["failures"],
+        log_uris,
+        context_s3_key=result.get("context_s3_key"),
+    )
+
+
 def notify_result(result: dict | None, log_uris: list[str]) -> None:
-    """예외 없이 끝난 실행의 백엔드 응답을 알림
+    """예외 없이 끝난 실행을 알림 (배치 제출만 했거나 모두 필터링된 실행 등은 알리지 않음)
 
-    백엔드로 전송하지 않은 실행은 새 게시물이 없는 정기 수집만 알림
-
-    백엔드가 요청을 거부한 응답(400, 422 등)은 재시도하지 않으려고 정상 반환된 것이므로 실패로 알림
+    백엔드로 전송한 게시물의 결과와 처리하지 못한 게시물은 따로 알리므로 한 실행에서 둘 다 발행될 수 있음
     발행 실패는 로그만 남김 (예외를 전파하면 이미 끝난 처리를 Lambda가 재시도함)
     """
-    try:
-        _notify_collection(result or {}, log_uris)
-        backend_response = _processed_result(result).get("backend_response")
-        if backend_response is not None:
-            _publish_response(backend_response, log_uris)
-    except Exception:
-        logger.exception("처리 결과 알림 발행 실패")
+    result = result or {}
+    # 정기 수집에서 바로 처리한 결과는 processed 안에 있음
+    processed = result.get("processed") or result
+    for notify, target in (
+        (_notify_collection, result),
+        (_notify_backend_response, processed),
+        (_notify_failed_pages, processed),
+    ):
+        try:
+            notify(target, log_uris)
+        except Exception:
+            # 하나가 실패해도 나머지 알림은 보냄
+            logger.exception("처리 결과 알림 발행 실패")
 
 
 def _is_last_attempt(lambda_context) -> bool:

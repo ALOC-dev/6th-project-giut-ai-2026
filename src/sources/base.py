@@ -5,6 +5,7 @@ sources/__init__.py의 SOURCES에 등록
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -21,6 +22,9 @@ class Source(ABC):
     # 사용할 프롬프트/캐시 키 묶음 (llm/prompts.py의 PromptSet 중 선택)
     prompts: PromptSet = CONTEST_PROMPTS
 
+    # 마지막 collect()에서 건너뛴 피드·게시물의 실패 내용 (실패 알림용, collect() 시작 시 새로 만듦)
+    collect_failures: Sequence[str] = ()
+
     def matches_url(self, url: str) -> bool:
         hostname = (urlparse(url).hostname or "").lower()
         return any(
@@ -36,6 +40,7 @@ class Source(ABC):
         state: S3에 저장된 이 사이트의 수집 상태 (저장된 값이 없으면 None)
         갱신된 상태는 배치 결과 처리가 성공한 뒤에 저장됨
         시간 구간만으로 수집하는 사이트는 상태로 None 반환
+        일부만 실패해 예외 없이 계속하는 경우 실패 내용을 self.collect_failures에 기록
         """
 
     def posted_date(self, page: dict) -> date | None:

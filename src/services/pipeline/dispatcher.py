@@ -171,6 +171,10 @@ async def _handle_unfinished_batch(
     log_batch_usage(lines, page_contexts, request_type, batch.id, batch.created_at)
     return {
         "abandoned": batch.id,
+        "failures": [
+            context.get("source_url") or custom_id
+            for custom_id, context in page_contexts.items()
+        ],
         "status": batch.status,
         "context_s3_key": context_s3_key,
     }

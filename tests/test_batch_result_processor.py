@@ -606,7 +606,9 @@ def test_process_image_batch_results(env):
     assert result == {
         "total": 3,
         "sent": 2,
+        "rejected": 0,
         "failed": 0,
+        "failures": [],
         "backend_error": None,
         "backend_response": {"status_code": 201, "body": {"message": "등록됨"}},
         "base64_retry_requests": 0,
@@ -778,6 +780,10 @@ def test_corrupt_output_line_fails_only_that_page(env):
 
     assert result["sent"] == 1 and result["failed"] == 1
     assert "배치 응답 없음" in env.store[TEXT_KEY]["failed"]["uos-1"]
+    context = env.store[TEXT_KEY]["contexts"]["uos-1"]
+    assert result["failures"] == [
+        f"{context['source_url']} ({env.store[TEXT_KEY]['failed']['uos-1']})"
+    ]
     assert env.store[TEXT_KEY]["processed_at"]
 
 
@@ -890,7 +896,12 @@ def test_unfinished_text_batch_is_resubmitted_once(env):
 
     # 재제출한 배치도 실패하면 포기 (수집 상태 저장·전송 없음)
     env.add_batch(new_batch_id, meta, "", "failed")
-    assert run(new_batch_id)["abandoned"] == new_batch_id
+    abandoned = run(new_batch_id)
+    assert abandoned["abandoned"] == new_batch_id
+    assert abandoned["failures"] == [
+        context["source_url"] for context in env.store[TEXT_KEY]["contexts"].values()
+    ]
+    assert abandoned["failures"]
     assert env.store[TEXT_KEY]["abandoned_at"]
     assert len(env.created_batches) == 1
     assert env.posted == [] and env.state_saves == []
@@ -983,6 +994,7 @@ def test_permanent_backend_rejection_stops_webhook_retry(env):
     )
 
     assert result["sent"] == 0 and result["backend_error"] == 422
+    assert result["rejected"] == 1 and result["failed"] == 0
     assert result["backend_response"] == {
         "status_code": 422,
         "body": {"message": "invalid"},
