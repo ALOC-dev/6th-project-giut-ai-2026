@@ -30,6 +30,10 @@ MAX_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 1.0
 
 
+class BackendResponseError(requests.HTTPError):
+    """백엔드가 4xx/5xx로 응답함 (수집 중 발생한 다른 사이트의 HTTPError와 구분)"""
+
+
 def is_permanent_error(exc: requests.HTTPError) -> bool:
     """다시 보내도 결과가 같은 요청 오류(4xx 중 RECOVERABLE_CLIENT_ERROR_CODES 제외)인지 판별"""
     status_code = exc.response.status_code if exc.response is not None else None
@@ -79,7 +83,10 @@ def post_competitions(
                 response.status_code not in RETRYABLE_STATUS_CODES
                 or attempt == max_attempts
             ):
-                response.raise_for_status()
+                raise BackendResponseError(
+                    f"백엔드 오류 응답 {response.status_code}: {COMPETITIONS_API_URL}",
+                    response=response,
+                )
             logger.warning("백엔드 전송 재시도 (%d/%d)", attempt, max_attempts)
         time.sleep(RETRY_BACKOFF_SECONDS * attempt)
 

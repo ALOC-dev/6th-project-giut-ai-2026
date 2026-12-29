@@ -128,6 +128,7 @@ class ContestKoreaSource(Source):
 
         수집 상태: {목록 이름: 마지막으로 수집한 str_no}
         """
+        self.collect_failures = []
         last_str_nos = _last_str_nos(state, start)
         names = list(LISTS)
         url_lists = await asyncio.gather(
@@ -150,8 +151,9 @@ class ContestKoreaSource(Source):
         for url in detail_urls:
             try:
                 page = await asyncio.to_thread(parse_contest_korea, url)
-            except Exception:
+            except Exception as exc:
                 logger.exception("콘테스트코리아 상세 페이지 파싱 실패: %s", url)
+                self.collect_failures.append(f"상세 페이지 파싱 실패: {url} ({exc!r})")
                 continue
             page["source_url"] = url
             pages.append(page)

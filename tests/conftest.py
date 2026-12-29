@@ -24,3 +24,6 @@ def _required_settings(monkeypatch):
     """
     for name in PIPELINE_REQUIRED_SETTINGS:
         monkeypatch.setattr(settings, name, f"test-{name.lower()}")
+    # 로컬 .env에 토픽이 있어도 테스트에서 실제 알림을 보내지 않도록 비움
+    monkeypatch.setattr(settings, "SNS_ON_SUCCESS_ARN", None)
+    monkeypatch.setattr(settings, "SNS_ON_FAILURE_ARN", None)

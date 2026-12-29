@@ -24,13 +24,13 @@ COLLECT_INTERVAL = timedelta(hours=12)  # EventBridge가 서울 기준 00시, 12
 
 async def _collect_all(
     start: datetime, end: datetime, saved_states: dict
-) -> tuple[list[tuple[str, dict]], dict]:
+) -> tuple[list[tuple[str, dict]], dict, list[str]]:
     """등록된 사이트를 동시에 수집
 
     한 사이트가 실패해도 나머지 사이트는 계속 처리하며,
     실패한 사이트의 수집 상태는 갱신하지 않음 (다음 수집에서 같은 위치부터 재시도)
 
-    반환값: ((사이트 이름, 페이지) 목록, 사이트별 갱신된 수집 상태)
+    반환값: ((사이트 이름, 페이지) 목록, 사이트별 갱신된 수집 상태, 사이트·게시물별 실패 내용)
     """
     names = list(SOURCES)
     results = await asyncio.gather(
@@ -40,15 +40,18 @@ async def _collect_all(
 
     pages = []
     new_states = {}
+    failures = []
     for name, result in zip(names, results):
         if isinstance(result, BaseException):
             logger.error("%s 수집 실패", name, exc_info=result)
+            failures.append(f"{name}: 사이트 수집 실패 ({result!r})")
             continue
+        failures.extend(f"{name}: {text}" for text in SOURCES[name].collect_failures)
         source_pages, state = result
         pages.extend((name, page) for page in source_pages)
         if state is not None:
             new_states[name] = state
-    return pages, new_states
+    return pages, new_states, failures
 
 
 async def run_scheduled_collection(run_at: datetime) -> dict:
@@ -73,6 +76,7 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
             backend_response(백엔드 응답 status_code·body), unsent_competitions(백엔드가 거부해 수동 재전송이 필요한 목록)
 
     반환값: batch_id, input_file_id, context_s3_key, source_states,
+        collected(수집한 페이지 수), collect_failures(사이트·게시물별 수집 실패 내용),
         processed(텍스트 요청 없이 바로 결과 처리한 경우 그 결과, 아니면 None)
     """
     if run_at.utcoffset() is None:
@@ -81,7 +85,7 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
     start = end - COLLECT_INTERVAL
     saved_states = await asyncio.to_thread(load_collector_state)
 
-    pages, new_states = await _collect_all(start, end, saved_states)
+    pages, new_states, failures = await _collect_all(start, end, saved_states)
 
     # 게시일을 알 수 없는 페이지는 수집일을 기준일로 사용
     collected_date = end.astimezone(settings.TIMEZONE).date()
@@ -104,9 +108,12 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
                     source_name=name,
                     reference_date=context["reference_date"],
                 )
-        except Exception:
+        except Exception as exc:
             # 한 페이지 실패가 전체 배치를 중단시키지 않도록 로그만 남기고 제외
             logger.exception("배치 요청 생성 실패: %s", page.get("source_url"))
+            failures.append(
+                f"{name}: 배치 요청 생성 실패: {page.get('source_url')} ({exc!r})"
+            )
             continue
         if custom_id in page_contexts:
             logger.warning("중복 custom_id 제외: %s", custom_id)
@@ -149,5 +156,7 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
         "input_file_id": batch_doc["input_file_id"],
         "context_s3_key": context_s3_key,
         "source_states": new_states,
+        "collected": len(pages),
+        "collect_failures": failures,
         "processed": processed,
     }

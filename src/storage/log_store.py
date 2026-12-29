@@ -31,6 +31,8 @@ BACKEND_REQUEST_LOG = "backend_requests"
 
 _buffer_lock = Lock()
 _buffers: dict[str, list[str]] = {GPT_USAGE_LOG: []}
+# 업로드에 성공한 로그 객체 위치 (take_saved_log_uris()로 꺼내 알림에 담음)
+_saved_uris: list[str] = []
 
 
 def _log_key(kind: str, at: datetime, extension: str) -> str:
@@ -48,6 +50,16 @@ def _put_log(key: str, body: str, content_type: str) -> None:
         Body=body.encode("utf-8"),
         ContentType=f"{content_type}; charset=utf-8",
     )
+    with _buffer_lock:
+        _saved_uris.append(f"s3://{settings.LOG_S3_BUCKET}/{key}")
+
+
+def take_saved_log_uris() -> list[str]:
+    """마지막으로 꺼낸 뒤 저장된 로그 파일들의 S3 위치를 반환하고 목록을 비움"""
+    with _buffer_lock:
+        uris = _saved_uris[:]
+        _saved_uris.clear()
+    return uris
 
 
 def _buffer_line(kind: str, line: str) -> None:

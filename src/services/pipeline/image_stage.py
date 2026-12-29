@@ -22,6 +22,7 @@ from services.pipeline.base64_retry import build_base64_requests
 from services.pipeline.finalize import (
     DATE_KEYS,
     ActivityFilteredError,
+    describe_failures,
     deserialize_fields,
     ensure_valid_activity,
     finalize_competition,
@@ -155,7 +156,8 @@ async def process_image_batch_results(
     이미지 로드에 실패한 페이지는 base64 재시도 배치로 넘기고 이번 전송에서 제외
     (base64 재시도 배치에서 또 실패하면 텍스트 단계 값으로 전송)
 
-    반환값: total(이미지 요청 페이지 수), sent(전송 건수), failed, backend_error,
+    반환값: total(이미지 요청 페이지 수), sent(전송 건수), rejected(백엔드가 거부한 건수),
+        failed(처리하지 못한 페이지 수), failures(그 페이지들의 주소와 사유), backend_error,
         backend_response(백엔드 응답 status_code·body, 전송하지 않았으면 None),
         base64_retry_requests(base64로 재시도한 페이지 수), base64_batch_id, context_s3_key
     """
@@ -195,7 +197,9 @@ async def process_image_batch_results(
     return {
         "total": len(page_contexts),
         "sent": len(competitions) if sent else 0,
+        "rejected": 0 if sent else len(competitions),
         "failed": len(failed),
+        "failures": describe_failures(page_contexts, failed),
         "backend_error": (batch_doc.get("backend_error") or {}).get("status_code"),
         "backend_response": batch_doc.get("backend_response"),
         "base64_retry_requests": len(retry_ids),

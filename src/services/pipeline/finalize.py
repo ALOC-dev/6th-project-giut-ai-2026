@@ -119,6 +119,14 @@ def record_failure(failed: dict[str, str] | None, custom_id: str, exc: Exception
         failed[custom_id] = f"{type(exc).__name__}: {exc}"
 
 
+def describe_failures(contexts: dict[str, dict], failed: dict[str, str]) -> list[str]:
+    """실패 알림에 담을 페이지별 실패 내용 (게시물 주소와 사유)"""
+    return [
+        f"{contexts.get(custom_id, {}).get('source_url') or custom_id} ({reason})"
+        for custom_id, reason in failed.items()
+    ]
+
+
 def report_failures(kind: str, context_s3_key: str, failed: dict[str, str]) -> None:
     """실패 페이지는 컨텍스트 문서의 failed에 남아 수동 재처리 가능 (수집 상태는 이미 진행됨)"""
     if failed:
@@ -131,7 +139,7 @@ def report_failures(kind: str, context_s3_key: str, failed: dict[str, str]) -> N
         )
 
 
-# Lambda 반환값이 on-success destination(SNS, 메시지 256KB 제한)으로 전달되므로 응답 본문 크기를 제한
+# 백엔드 응답이 SNS 알림(메시지 256KB 제한)으로 전달되므로 응답 본문 크기를 제한
 MAX_RESPONSE_BODY_BYTES = 100_000
 TRUNCATED_BODY_CHARS = 20_000
 

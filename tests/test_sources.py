@@ -19,7 +19,7 @@ from services.batch import request_lines
 from services.pipeline import collection
 from sources import SOURCES, find_source_by_url, get_source
 from sources.base import Source
-from sources import contest_korea
+from sources import contest_korea, uos
 from sources.contest_korea import _last_str_nos
 from storage import collector_state
 
@@ -205,6 +205,10 @@ def test_run_scheduled_collection_skips_failed_source(monkeypatch, fake_env):
     assert broken.received_state is None
     # 실패한 사이트와 상태가 없는 사이트는 갱신하지 않음
     assert result["source_states"] == {"ok": {"cursor": 2}}
+    assert result["collected"] == 2
+    assert result["collect_failures"] == [
+        "broken: 사이트 수집 실패 (RuntimeError('site down'))"
+    ]
 
     batch_doc = fake_env.saved[result["context_s3_key"]]
     assert batch_doc["contexts"] == {
@@ -224,6 +228,75 @@ def test_run_scheduled_collection_skips_failed_source(monkeypatch, fake_env):
         },
     }
     assert [line["custom_id"] for line in fake_env.lines] == ["ok-0"]
+
+
+def test_contest_korea_records_failed_detail_pages(monkeypatch):
+    url = "https://www.contestkorea.com/sub/view.php?str_no=202611290007"
+
+    async def detail_urls(list_url, last_str_no):
+        return [url]
+
+    def broken(url):
+        raise ValueError("bad html")
+
+    monkeypatch.setattr(contest_korea, "_contest_korea_detail_urls", detail_urls)
+    monkeypatch.setattr(contest_korea, "parse_contest_korea", broken)
+    source = contest_korea.ContestKoreaSource()
+
+    pages, _ = asyncio.run(source.collect(RUN_AT, RUN_AT, None))
+    assert pages == []
+    assert source.collect_failures == [
+        f"상세 페이지 파싱 실패: {url} (ValueError('bad html'))"
+    ]
+
+    # 같은 실행 환경의 다음 수집에 이전 실패가 남지 않음
+    monkeypatch.setattr(contest_korea, "parse_contest_korea", lambda url: {})
+    pages, _ = asyncio.run(source.collect(RUN_AT, RUN_AT, None))
+    assert len(pages) == 1 and source.collect_failures == []
+
+
+def test_uos_records_failed_feeds(monkeypatch):
+    bad_feed = uos.UOS_RSS_FEEDS[0]
+
+    def parse(url):
+        if url == bad_feed:
+            raise ValueError("bad rss")
+        return []
+
+    monkeypatch.setattr(uos, "parse_uos_rss", parse)
+    source = uos.UosSource()
+
+    assert asyncio.run(source.collect(RUN_AT, RUN_AT, None)) == ([], None)
+    assert source.collect_failures == [
+        f"RSS 파싱 실패: {bad_feed} (ValueError('bad rss'))"
+    ]
+
+
+def test_run_scheduled_collection_reports_page_failures(monkeypatch, fake_env):
+    class BrokenRequest(FakeSource):
+        def build_request(self, index, page):
+            raise ValueError("bad page")
+
+    source = BrokenRequest("site", [{"source_url": "https://a"}])
+    source.collect_failures = ["RSS 파싱 실패"]
+    _use_sources(monkeypatch, source)
+
+    result = asyncio.run(collection.run_scheduled_collection(RUN_AT))
+
+    assert result["collected"] == 1 and result["batch_id"] is None
+    assert result["collect_failures"] == [
+        "site: RSS 파싱 실패",
+        "site: 배치 요청 생성 실패: https://a (ValueError('bad page'))",
+    ]
+
+
+def test_run_scheduled_collection_without_pages(monkeypatch, fake_env):
+    _use_sources(monkeypatch, FakeSource("site"))
+
+    result = asyncio.run(collection.run_scheduled_collection(RUN_AT))
+
+    assert result["collected"] == 0 and result["collect_failures"] == []
+    assert result["batch_id"] is None and fake_env.batches == []
 
 
 # ---------- 연도 없는 날짜의 기준일(게시일) ----------
