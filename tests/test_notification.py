@@ -1,6 +1,8 @@
+import io
 import json
 from types import SimpleNamespace
 
+from botocore.exceptions import ClientError
 from openai.types import CompletionUsage
 import pytest
 import requests
@@ -9,7 +11,8 @@ from api import batch_task
 from config.settings import settings
 import main
 from services import backend_client, notification
-from storage import log_store
+from storage import batch_context, log_store
+from storage.failed_attempts import record_failed_attempt
 
 SUCCESS_TOPIC = "arn:aws:sns:ap-northeast-2:123:giut-success"
 FAILURE_TOPIC = "arn:aws:sns:ap-northeast-2:123:giut-failure"
@@ -49,6 +52,35 @@ def sns(monkeypatch):
     monkeypatch.setattr(notification, "_sns_client", fake)
     monkeypatch.setattr(settings, "SNS_ON_SUCCESS_ARN", SUCCESS_TOPIC)
     monkeypatch.setattr(settings, "SNS_ON_FAILURE_ARN", FAILURE_TOPIC)
+    # 기본은 마지막 시도로 둠 (횟수 기록은 attempt_store를 쓰는 테스트에서 검증)
+    monkeypatch.setattr(
+        notification,
+        "record_failed_attempt",
+        lambda request_id: notification.MAX_INVOKE_ATTEMPTS,
+    )
+    return fake
+
+
+class FakeAttemptStore:
+    """실패 횟수를 저장하는 S3 (객체 키 → 내용)"""
+
+    def __init__(self):
+        self.objects = {}
+
+    def get_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        return {"Body": io.BytesIO(self.objects[Key])}
+
+    def put_object(self, Bucket, Key, Body, **kwargs):
+        self.objects[Key] = Body
+
+
+@pytest.fixture
+def attempt_store(sns, monkeypatch):
+    fake = FakeAttemptStore()
+    monkeypatch.setattr(batch_context, "_s3", fake)
+    monkeypatch.setattr(notification, "record_failed_attempt", record_failed_attempt)
     return fake
 
 
@@ -146,7 +178,7 @@ def test_missing_topic_skips_publish(sns, monkeypatch):
     monkeypatch.setattr(settings, "SNS_ON_SUCCESS_ARN", None)
     monkeypatch.setattr(settings, "SNS_ON_FAILURE_ARN", None)
     notification.notify_result({"backend_response": RESPONSE}, [])
-    notification.notify_error(RuntimeError("x"), EVENT, None, [])
+    assert not notification.notify_error(RuntimeError("x"), EVENT, CONTEXT, [])
     assert sns.published == []
 
 
@@ -228,7 +260,12 @@ def test_other_error_is_notified_without_response(sns, s3, monkeypatch):
     assert "raise result" in stack_trace[-1]
     assert record == {
         "version": "1.0",
-        "requestContext": {"requestId": "req-1", "functionArn": FUNCTION_ARN},
+        "requestContext": {
+            "requestId": "req-1",
+            "functionArn": FUNCTION_ARN,
+            "condition": "RetriesExhausted",
+            "approximateInvokeCount": 3,
+        },
         "requestPayload": EVENT,
         "responseContext": {
             "statusCode": 200,
@@ -305,6 +342,166 @@ def test_error_event_over_sns_limit_even_if_compact_keeps_original_exception(
     assert sns.published == []
 
 
+# ---------- 마지막 시도에서만 실패 알림 ----------
+
+
+def _context(request_id: str) -> SimpleNamespace:
+    return SimpleNamespace(**{**vars(CONTEXT), "aws_request_id": request_id})
+
+
+def test_only_last_attempt_is_notified(sns, s3, attempt_store, monkeypatch):
+    _process_returning(monkeypatch, RuntimeError("s3 down"))
+
+    for _ in range(2):
+        # 앞선 시도는 알리지 않고 원래 예외를 전파해 재시도
+        with pytest.raises(RuntimeError, match="^s3 down$") as raised:
+            main.lambda_handler(EVENT, _context("req-a"))
+        assert type(raised.value) is RuntimeError
+    # 다른 요청의 실패는 따로 셈
+    with pytest.raises(RuntimeError, match="^s3 down$"):
+        main.lambda_handler(EVENT, _context("req-b"))
+    assert sns.published == []
+
+    with pytest.raises(notification.NotifiedError):
+        main.lambda_handler(EVENT, _context("req-a"))
+    (call,) = sns.published
+    assert _message_json(call["Message"])["requestContext"]["requestId"] == "req-a"
+
+
+def test_recovered_retry_sends_only_success(sns, s3, attempt_store, monkeypatch):
+    _process_returning(monkeypatch, RuntimeError("temporary"))
+    with pytest.raises(RuntimeError, match="^temporary$"):
+        main.lambda_handler(EVENT, CONTEXT)
+
+    _process_returning(monkeypatch, {"backend_response": RESPONSE})
+    main.lambda_handler(EVENT, CONTEXT)
+
+    assert [call["TopicArn"] for call in sns.published] == [SUCCESS_TOPIC]
+
+
+def test_attempt_count_failure_keeps_original_exception(
+    sns, s3, attempt_store, monkeypatch
+):
+    """횟수를 셀 수 없으면 원래 예외를 전파해 on-failure destination 메일에 맡김"""
+
+    def denied(**kwargs):
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+
+    monkeypatch.setattr(attempt_store, "get_object", denied)
+    _process_returning(monkeypatch, RuntimeError("s3 down"))
+
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="^s3 down$"):
+            main.lambda_handler(EVENT, CONTEXT)
+    assert sns.published == []
+
+
+def test_missing_request_id_is_not_notified(sns):
+    assert notification.notify_error(RuntimeError("x"), EVENT, None, []) is False
+    assert sns.published == []
+
+
+def test_record_failed_attempt_counts_per_request(attempt_store, monkeypatch):
+    monkeypatch.setattr(settings, "BATCH_CONTEXT_S3_PREFIX", "ctx")
+
+    assert [record_failed_attempt("req-a") for _ in range(3)] == [1, 2, 3]
+    assert record_failed_attempt("req-b") == 1
+    assert {key: json.loads(body) for key, body in attempt_store.objects.items()} == {
+        "ctx/failed_attempts/req-a.json": {"count": 3},
+        "ctx/failed_attempts/req-b.json": {"count": 1},
+    }
+
+
+def test_backend_error_is_notified_only_on_last_attempt(
+    sns, s3, attempt_store, monkeypatch
+):
+    """백엔드 5xx도 재시도로 해결될 수 있으므로 마지막 시도의 응답만 알림"""
+    _backend_reply(monkeypatch, 503, '{"message": "점검 중"}'.encode())
+    with pytest.raises(requests.HTTPError) as error:
+        backend_client.post_competitions([], "key", max_attempts=1)
+    _process_returning(monkeypatch, error.value)
+
+    for _ in range(2):
+        with pytest.raises(backend_client.BackendResponseError):
+            main.lambda_handler(EVENT, CONTEXT)
+    assert sns.published == []
+
+    with pytest.raises(notification.NotifiedError):
+        main.lambda_handler(EVENT, CONTEXT)
+    (call,) = sns.published
+    assert call["Subject"] == "[giut-ai] Failure: backend response 503"
+    assert _message_json(call["Message"])["body"] == {"message": "점검 중"}
+
+
+def test_rejected_response_is_notified_without_counting(
+    sns, s3, attempt_store, monkeypatch
+):
+    """백엔드 거부(422 등)는 재시도하지 않으므로 첫 실행에서 바로 알림"""
+    rejected = {"status_code": 422, "body": {"message": "잘못된 요청"}}
+    _process_returning(monkeypatch, {"backend_response": rejected})
+
+    main.lambda_handler(EVENT, CONTEXT)
+
+    assert [call["TopicArn"] for call in sns.published] == [FAILURE_TOPIC]
+    assert attempt_store.objects == {}
+
+
+def test_uncounted_attempt_leaves_final_failure_to_destination(
+    sns, s3, attempt_store, monkeypatch
+):
+    """한 번이 제한시간 초과 등으로 강제 종료되어 기록되지 않으면, 마지막 시도도 원래 예외를 전파"""
+    _process_returning(monkeypatch, RuntimeError("s3 down"))
+
+    for _ in range(notification.MAX_INVOKE_ATTEMPTS - 1):
+        with pytest.raises(RuntimeError, match="^s3 down$") as raised:
+            main.lambda_handler(EVENT, CONTEXT)
+        assert type(raised.value) is RuntimeError
+    assert sns.published == []
+
+
+def test_attempt_save_failure_keeps_original_exception(
+    sns, s3, attempt_store, monkeypatch
+):
+    """읽기는 되지만 쓰기가 안 되는 경우도 원래 예외를 가리지 않음"""
+
+    def denied(**kwargs):
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject")
+
+    monkeypatch.setattr(attempt_store, "put_object", denied)
+    _process_returning(monkeypatch, RuntimeError("s3 down"))
+
+    with pytest.raises(RuntimeError, match="^s3 down$"):
+        main.lambda_handler(EVENT, CONTEXT)
+    assert sns.published == []
+
+
+def test_publish_failure_on_last_attempt_keeps_original_exception(
+    sns, s3, attempt_store, monkeypatch
+):
+    _process_returning(monkeypatch, RuntimeError("s3 down"))
+    sns.error = ValueError("sns down")
+
+    for _ in range(notification.MAX_INVOKE_ATTEMPTS):
+        with pytest.raises(RuntimeError, match="^s3 down$") as raised:
+            main.lambda_handler(EVENT, CONTEXT)
+        assert type(raised.value) is RuntimeError
+
+
+def test_webhook_exception_is_not_counted(sns, s3, attempt_store, monkeypatch):
+    """웹훅은 동기 호출이라 Lambda가 재시도하지 않음"""
+
+    async def boom(event, lambda_context):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(main, "handle_webhook", boom)
+    with pytest.raises(RuntimeError, match="^bug$"):
+        main.lambda_handler(
+            {"requestContext": {}, "httpMethod": "POST", "path": "/", "headers": {}},
+            CONTEXT,
+        )
+    assert attempt_store.objects == {}
+
+
 # ---------- 정기 수집 이벤트 ----------
 
 SCHEDULE_EVENT = {"source": "aws.scheduler", "time": "2026-12-28T03:00:00Z"}
@@ -365,6 +562,21 @@ def test_schedule_failure_is_notified(sns, s3, monkeypatch):
     record = _message_json(call["Message"])
     assert record["requestPayload"] == SCHEDULE_EVENT
     assert record["responsePayload"]["errorMessage"] == "openai down"
+
+
+def test_schedule_failure_is_notified_only_on_last_attempt(
+    sns, s3, attempt_store, monkeypatch
+):
+    _collection_returning(monkeypatch, RuntimeError("openai down"))
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="^openai down$"):
+            main.lambda_handler(SCHEDULE_EVENT, CONTEXT)
+    assert sns.published == []
+
+    with pytest.raises(notification.NotifiedError):
+        main.lambda_handler(SCHEDULE_EVENT, CONTEXT)
+    assert [call["TopicArn"] for call in sns.published] == [FAILURE_TOPIC]
 
 
 # ---------- 저장된 로그 위치 ----------

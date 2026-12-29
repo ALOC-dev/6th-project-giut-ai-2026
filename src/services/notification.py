@@ -22,9 +22,12 @@ from botocore.config import Config
 from config.settings import settings
 from services.backend_client import BackendResponseError
 from services.pipeline.finalize import summarize_response
+from storage.failed_attempts import record_failed_attempt
 
 logger = logging.getLogger(__name__)
 
+# Lambda 비동기 호출의 최대 시도 횟수 (첫 실행 + 기본 재시도 2회, Lambda 설정을 바꾸면 함께 수정)
+MAX_INVOKE_ATTEMPTS = 3
 SNS_MAX_MESSAGE_BYTES = 256 * 1024
 MAX_SUBJECT_CHARS = 99  # SNS 제목은 100자 미만
 MAX_ERROR_MESSAGE_CHARS = 2_000
@@ -68,11 +71,8 @@ def format_response(backend_response: dict, log_uris: list[str]) -> str:
 def format_error(
     exc: Exception, event: dict, lambda_context, log_uris: list[str]
 ) -> str:
-    """백엔드 응답이 없는 실패를 Lambda on-failure destination 메시지와 같은 구조로 들여써 담음
-
-    condition(재시도 소진 여부)과 approximateInvokeCount(시도 횟수)는 코드에서 알 수 없어 제외
-    """
-    # 같은 이벤트의 재시도는 요청 ID가 같으므로 알림끼리 연결하고 CloudWatch 로그를 찾을 수 있음
+    """백엔드 응답이 없는 최종 실패를 Lambda on-failure destination 메시지와 같은 구조로 들여써 담음"""
+    # 재시도도 요청 ID가 같으므로 CloudWatch에서 모든 시도의 로그를 찾을 수 있음
     request_id = getattr(lambda_context, "aws_request_id", None)
     now = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     record = {
@@ -81,6 +81,8 @@ def format_error(
         "requestContext": {
             "requestId": request_id,
             "functionArn": getattr(lambda_context, "invoked_function_arn", None),
+            "condition": "RetriesExhausted",
+            "approximateInvokeCount": MAX_INVOKE_ATTEMPTS,
         },
         "requestPayload": event,
         "responseContext": {
@@ -137,16 +139,30 @@ def notify_result(result: dict | None, log_uris: list[str]) -> None:
         logger.exception("처리 결과 알림 발행 실패")
 
 
+def _is_last_attempt(lambda_context) -> bool:
+    """이번 실패를 기록하고, 더 이상 재시도되지 않는 마지막 시도인지 확인"""
+    request_id = getattr(lambda_context, "aws_request_id", None)
+    if not request_id:
+        logger.warning("요청 ID가 없어 몇 번째 시도인지 알 수 없음, 실패 알림 생략")
+        return False
+    attempt = record_failed_attempt(request_id)
+    logger.info("실패 횟수 %d/%d: %s", attempt, MAX_INVOKE_ATTEMPTS, request_id)
+    return attempt >= MAX_INVOKE_ATTEMPTS
+
+
 def notify_error(
     exc: Exception, event: dict, lambda_context, log_uris: list[str]
 ) -> bool:
     """예외로 끝난 실행을 실패로 알림 (백엔드 5xx 등 오류 응답이 원인이면 그 응답을 보냄)
 
-    Lambda가 재시도할 때마다 실행되므로 끝까지 실패하면 시도 횟수만큼 발행됨
-    발행 실패는 로그만 남김 (원래 예외를 가리지 않도록)
+    재시도로 해결될 수 있으므로 마지막 시도에서만 발행
+    횟수를 세지 못했거나(S3 오류, 앞선 시도의 강제 종료) 발행에 실패하면 로그만 남기고 False를 반환
+    → 원래 예외가 전파되어 재시도 소진 후 on-failure destination이 대신 알림
     반환값: 알림을 발행했는지
     """
     try:
+        if not _is_last_attempt(lambda_context):
+            return False
         if isinstance(exc, BackendResponseError):
             return _publish_response(summarize_response(exc.response), log_uris)
         return _publish(

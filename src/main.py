@@ -60,12 +60,13 @@ def lambda_handler(event: dict, lambda_context) -> dict:
         finally:
             flush_logs()
     except Exception as exc:
+        # 알림 과정에서 제한시간을 넘겨도 원인이 남도록 먼저 기록
+        logger.exception("처리 실패")
         # 웹훅은 OpenAI가 재전송하고, 이벤트에 서명 헤더가 들어 있으므로 알리지 않음
         if not is_api_gateway_event(event) and notify_error(
             exc, event, lambda_context, take_saved_log_uris()
         ):
-            # 예외는 그대로 전파해 재시도하되, on-failure destination 메일은 걸러지도록 표시
-            logger.exception("처리 실패 (실패 알림 발행됨)")
+            # 이미 알렸으므로 on-failure destination 메일은 구독 필터에서 걸러지도록 표시
             raise NotifiedError(f"{type(exc).__name__}: {exc}") from exc
         raise
     notify_result(result, take_saved_log_uris())
