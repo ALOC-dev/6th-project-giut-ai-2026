@@ -159,7 +159,8 @@ async def process_image_batch_results(
     반환값: total(이미지 요청 페이지 수), sent(전송 건수), rejected(백엔드가 거부한 건수),
         failed(처리하지 못한 페이지 수), failures(그 페이지들의 주소와 사유), backend_error,
         backend_response(백엔드 응답 status_code·body, 전송하지 않았으면 None),
-        base64_retry_requests(base64로 재시도한 페이지 수), base64_batch_id, context_s3_key
+        base64_retry_requests(base64로 재시도한 페이지 수), base64_batch_id,
+        base64_context_s3_key, text_context_key(짝이 되는 텍스트 배치 컨텍스트 키), context_s3_key
     """
     batch_doc = await asyncio.to_thread(load_batch_context, context_s3_key)
     if batch_doc.get("processed_at"):
@@ -204,5 +205,7 @@ async def process_image_batch_results(
         "backend_response": batch_doc.get("backend_response"),
         "base64_retry_requests": len(retry_ids),
         "base64_batch_id": batch_doc.get("base64_batch_id"),
+        "base64_context_s3_key": batch_doc.get("base64_context_s3_key"),
+        "text_context_key": batch_doc.get("text_context_key"),
         "context_s3_key": context_s3_key,
     }

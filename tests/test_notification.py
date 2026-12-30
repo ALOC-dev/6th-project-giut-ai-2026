@@ -11,7 +11,7 @@ from api import batch_task
 from config.settings import settings
 import main
 from services import backend_client, notification
-from storage import batch_context, failed_attempts, log_store
+from storage import batch_context, failed_attempts, log_store, pending_results
 from storage.failed_attempts import record_failed_attempt
 
 SUCCESS_TOPIC = "arn:aws:sns:ap-northeast-2:123:giut-success"
@@ -81,10 +81,11 @@ class FakeAttemptStore:
 
 @pytest.fixture(autouse=True)
 def fake_attempt_s3(monkeypatch):
-    """실패 횟수 기록·삭제가 실제 S3로 가지 않도록 모든 테스트에서 대체"""
+    """실패 횟수와 보관한 처리 결과가 실제 S3로 가지 않도록 모든 테스트에서 대체"""
     fake = FakeAttemptStore()
     monkeypatch.setattr(batch_context, "_s3", fake)
     monkeypatch.setattr(failed_attempts, "_s3", fake)
+    monkeypatch.setattr(pending_results, "_s3", fake)
     return fake
 
 
@@ -792,6 +793,165 @@ def test_all_filtered_pages_are_not_notified(sns):
         {"sent": 0, "rejected": 0, "failed": 0, "backend_response": None}, []
     )
     assert sns.published == []
+
+
+# ---------- 단계별 결과를 합쳐 한 번만 알림 ----------
+
+TEXT_KEY = "ctx/20261230T0000.json"
+IMAGE_KEY = "ctx/20261230T0000_image.json"
+B64_KEY = "ctx/20261230T0000_image_b64.json"
+
+
+def _stage_result(ids, *, failed=0, status_code=201, **keys) -> dict:
+    """ids: 백엔드로 보낸 공모전 id (None이면 전송하지 않음)"""
+    accepted = status_code < 400
+    response = None
+    if ids is not None:
+        body = [{"id": i} for i in ids] if accepted else {"message": "거부"}
+        response = {"status_code": status_code, "body": body}
+    return {
+        "sent": len(ids or []) if accepted else 0,
+        "rejected": 0 if accepted else len(ids),
+        "failed": failed,
+        "backend_response": response,
+        **keys,
+    }
+
+
+def _text_result(ids, has_image=True, **kwargs) -> dict:
+    image_key = IMAGE_KEY if has_image else None
+    return _stage_result(
+        ids, context_s3_key=TEXT_KEY, image_context_s3_key=image_key, **kwargs
+    )
+
+
+def _image_result(ids, has_base64=False, **kwargs) -> dict:
+    return _stage_result(
+        ids,
+        context_s3_key=IMAGE_KEY,
+        text_context_key=TEXT_KEY,
+        base64_context_s3_key=B64_KEY if has_base64 else None,
+        **kwargs,
+    )
+
+
+def _base64_result(ids, **kwargs) -> dict:
+    return _stage_result(
+        ids,
+        context_s3_key=B64_KEY,
+        text_context_key=TEXT_KEY,
+        base64_context_s3_key=None,
+        **kwargs,
+    )
+
+
+def _sent_mails(sns) -> list[tuple[str, str]]:
+    return [(call["TopicArn"], call["Subject"]) for call in sns.published]
+
+
+def test_text_and_image_results_are_sent_in_one_mail(sns, fake_attempt_s3):
+    notification.notify_result(_text_result([1, 2], failed=1), ["s3://text"])
+    assert sns.published == []
+
+    notification.notify_result(_image_result([3]), ["s3://image"])
+
+    assert _sent_mails(sns) == [
+        (SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 3, failed 1)")
+    ]
+    assert _message_json(sns.published[0]["Message"]) == {
+        "success_count": 3,
+        "failed_count": 1,
+        "status_code": 201,
+        "body": [{"id": 1}, {"id": 2}, {"id": 3}],
+        "log_files": ["s3://text", "s3://image"],
+    }
+    assert fake_attempt_s3.objects == {}
+
+
+def test_base64_retry_result_is_included(sns, fake_attempt_s3):
+    notification.notify_result(_text_result([1]), [])
+    notification.notify_result(_image_result([2], has_base64=True), [])
+    assert sns.published == []
+
+    notification.notify_result(_base64_result([3]), [])
+
+    (call,) = sns.published
+    assert _message_json(call["Message"])["body"] == [{"id": 1}, {"id": 2}, {"id": 3}]
+    assert fake_attempt_s3.objects == {}
+
+
+def test_text_result_without_image_stage_is_sent_immediately(sns):
+    notification.notify_result(_text_result([1], has_image=False), [])
+    assert _sent_mails(sns) == [
+        (SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 1, failed 0)")
+    ]
+
+
+@pytest.mark.parametrize("text_ids, image_ids", [([1], None), (None, [1])])
+def test_one_stage_without_response(sns, text_ids, image_ids):
+    """한 단계에서 보낼 것이 없었어도 나머지 단계의 응답과 전체 건수를 알림"""
+    notification.notify_result(_text_result(text_ids, failed=1), [])
+    notification.notify_result(_image_result(image_ids, failed=1), [])
+
+    (call,) = sns.published
+    message = _message_json(call["Message"])
+    assert message["body"] == [{"id": 1}]
+    assert (message["success_count"], message["failed_count"]) == (1, 2)
+
+
+def test_no_mail_when_no_stage_sent_anything(sns, fake_attempt_s3):
+    notification.notify_result(_text_result(None), [])
+    notification.notify_result(_image_result(None), [])
+    assert sns.published == [] and fake_attempt_s3.objects == {}
+
+
+def test_rejection_is_sent_immediately_and_counted_in_merged_mail(sns):
+    notification.notify_result(_text_result([1, 2], status_code=422), [])
+    assert _sent_mails(sns) == [
+        (FAILURE_TOPIC, "[giut-ai] Failure: backend response 422 (success 0, failed 2)")
+    ]
+
+    notification.notify_result(_image_result([3]), [])
+    assert _sent_mails(sns)[1:] == [
+        (SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 1, failed 2)")
+    ]
+    assert _message_json(sns.published[1]["Message"])["body"] == [{"id": 3}]
+
+
+def test_text_result_is_sent_if_image_stage_finished_first(sns):
+    batch_context.save_batch_context(IMAGE_KEY, {"processed_at": "2026-12-30T01:00:00"})
+    notification.notify_result(_text_result([1]), [])
+    assert [topic for topic, _ in _sent_mails(sns)] == [SUCCESS_TOPIC]
+
+
+@pytest.mark.parametrize("operation", ["get_object", "put_object"])
+def test_storage_failure_does_not_lose_mail(sns, fake_attempt_s3, monkeypatch, operation):
+    """보관하거나 읽지 못하면 합치지 못하더라도 각 단계의 결과를 알림"""
+
+    def denied(**kwargs):
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, operation)
+
+    monkeypatch.setattr(fake_attempt_s3, operation, denied)
+    notification.notify_result(_text_result([1]), [])
+    notification.notify_result(_image_result([2]), [])
+    assert [_message_json(call["Message"])["body"] for call in sns.published] == [
+        [{"id": 1}],
+        [{"id": 2}],
+    ]
+
+
+def test_merged_body_over_sns_limit_is_omitted(sns):
+    text, image = _text_result([1]), _image_result([2])
+    for result in (text, image):
+        result["backend_response"]["body"] = [{"summary": "x" * 140_000}]
+    notification.notify_result(text, ["s3://text"])
+    notification.notify_result(image, ["s3://image"])
+
+    (call,) = sns.published
+    message = _message_json(call["Message"])
+    assert message["body"].startswith("응답이 너무 커서 생략됨")
+    assert message["success_count"] == 2
+    assert message["log_files"] == ["s3://text", "s3://image"]
 
 
 # ---------- 저장된 로그 위치 ----------

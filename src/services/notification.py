@@ -1,6 +1,6 @@
 """처리 결과(백엔드 응답)와 실패를 읽기 좋게 포맷팅해 SNS(→ 이메일)로 알림
 
-- SNS_ON_SUCCESS_ARN: 백엔드가 정상 응답한 실행, 새 게시물이 없는 정기 수집
+- SNS_ON_SUCCESS_ARN: 백엔드가 정상 응답한 결과(모든 단계가 끝나면 합쳐서 한 번), 새 게시물이 없는 정기 수집
 - SNS_ON_FAILURE_ARN: 예외로 끝난 실행, 백엔드가 4xx/5xx로 응답한 실행,
   수집·추출에 실패한 게시물 (나머지 게시물의 백엔드 전송 결과와 별도로 발행)
 
@@ -23,7 +23,13 @@ from botocore.config import Config
 from config.settings import settings
 from services.backend_client import BackendResponseError
 from services.pipeline.finalize import summarize_response
+from storage.batch_context import load_batch_context_if_exists
 from storage.failed_attempts import clear_failed_attempts, record_failed_attempt
+from storage.pending_results import (
+    clear_pending_results,
+    load_pending_results,
+    save_pending_results,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +70,13 @@ def format_response(
 ) -> str:
     """백엔드 응답(status_code, body)에 처리 건수(counts)와 로그 파일 위치(log_files)를 더한 JSON"""
     # 본문이 길어도 건수가 먼저 보이도록 앞에 둠
-    return _to_json({**(counts or {}), **backend_response, "log_files": log_uris})
+    content = {**(counts or {}), **backend_response, "log_files": log_uris}
+    message = _to_json(content)
+    if len(message.encode("utf-8")) > SNS_MAX_MESSAGE_BYTES:
+        # 여러 단계의 응답을 합치면 한 줄 JSON도 제한을 넘을 수 있음
+        content["body"] = "응답이 너무 커서 생략됨 (전체 내용은 log_files 참고)"
+        message = _to_json(content)
+    return message
 
 
 def format_error(
@@ -172,15 +184,69 @@ def _notify_collection(result: dict, log_uris: list[str]) -> None:
         )
 
 
+def _is_processed(context_s3_key: str) -> bool:
+    return bool((load_batch_context_if_exists(context_s3_key) or {}).get("processed_at"))
+
+
+def _merge_responses(responses: list[dict]) -> dict:
+    """단계별 백엔드 성공 응답을 하나로 합침 (body 목록을 이어 붙임)"""
+    if len(responses) == 1:
+        return responses[0]
+    body = []
+    for response in responses:
+        content = response["body"]
+        body.extend(content if isinstance(content, list) else [content])
+    return {"status_code": responses[-1]["status_code"], "body": body}
+
+
 def _notify_backend_response(result: dict, log_uris: list[str]) -> None:
-    """백엔드로 전송한 게시물의 결과를 응답 상태 코드에 따라 성공 또는 실패로 알림"""
-    backend_response = result.get("backend_response")
-    if backend_response is not None:
-        counts = {
-            "success_count": result.get("sent", 0),
-            "failed_count": result.get("failed", 0) + result.get("rejected", 0),
-        }
-        _publish_response(backend_response, log_uris, counts)
+    """백엔드 전송 결과를 모든 단계(텍스트, 이미지, base64 재시도)가 끝났을 때 합쳐서 알림
+
+    - 다음 단계가 남았으면 이번 결과를 보관만 하고, 마지막 단계에서 합쳐 성공으로 발행
+    - 백엔드가 거부한 응답(400, 422 등)은 수동 조치가 필요하므로 기다리지 않고 바로 실패로 발행
+      (합친 알림에는 실패 건수로만 포함)
+    """
+    response = result.get("backend_response")
+    if response is None and "sent" not in result:
+        return  # 배치 결과를 처리한 실행이 아님
+    counts = {
+        "success_count": result.get("sent", 0),
+        "failed_count": result.get("failed", 0) + result.get("rejected", 0),
+    }
+    if response is not None and response["status_code"] >= 400:
+        _publish_response(response, log_uris, counts)
+        response = None
+
+    text_context_key = result.get("text_context_key") or result.get("context_s3_key")
+    previous = []
+    if result.get("text_context_key"):
+        try:
+            previous = load_pending_results(text_context_key)
+        except Exception:
+            # 앞 단계 결과를 읽지 못해도 이번 단계 결과는 알림
+            logger.exception("보관한 처리 결과 로드 실패: %s", text_context_key)
+    stages = [*previous, {**counts, "response": response, "log_files": log_uris}]
+
+    next_context_key = result.get("image_context_s3_key") or result.get(
+        "base64_context_s3_key"
+    )
+    if next_context_key:
+        try:
+            # 다음 단계가 먼저 끝났으면 합쳐 줄 실행이 없으므로 여기서 바로 알림
+            if not _is_processed(next_context_key):
+                save_pending_results(text_context_key, stages)
+                return
+        except Exception:
+            logger.exception("처리 결과 보관 실패, 바로 알림: %s", text_context_key)
+
+    responses = [stage["response"] for stage in stages if stage["response"]]
+    if not responses or _publish_response(
+        _merge_responses(responses),
+        [uri for stage in stages for uri in stage["log_files"]],
+        {key: sum(stage[key] for stage in stages) for key in counts},
+    ):
+        if previous:
+            clear_pending_results(text_context_key)
 
 
 def _notify_failed_pages(result: dict, log_uris: list[str]) -> None:

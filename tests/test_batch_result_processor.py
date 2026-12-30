@@ -510,6 +510,7 @@ def test_process_text_batch_results_submits_image_batch_and_posts(env):
 
     assert result["sent"] == 1 and result["image_requests"] == 1
     assert result["image_context_s3_key"] == IMAGE_KEY
+    assert result["image_context_s3_key"] == IMAGE_KEY
     assert [[c["title"] for c in batch] for batch in env.posted] == [["바로전송"]]
     assert env.state_saves == [env.store[TEXT_KEY]["source_states"]]
     assert env.webhooks_ensured == ["image"]
@@ -613,6 +614,8 @@ def test_process_image_batch_results(env):
         "backend_response": {"status_code": 201, "body": {"message": "등록됨"}},
         "base64_retry_requests": 0,
         "base64_batch_id": None,
+        "base64_context_s3_key": None,
+        "text_context_key": TEXT_KEY,
         "context_s3_key": IMAGE_KEY,
     }
     by_title = {c["title"]: c for c in env.posted[-1]}
@@ -1151,6 +1154,8 @@ def test_image_fetch_failure_is_retried_with_base64(env, base64_images):
 
     # uos-2는 재시도 배치로 넘어가 이번 전송에서 제외, uos-3은 마감 지나 필터링
     assert result["sent"] == 1 and result["base64_retry_requests"] == 1
+    assert result["base64_context_s3_key"] == B64_KEY
+    assert result["text_context_key"] == TEXT_KEY
     assert [c["title"] for c in env.posted[-1]] == ["이미지로채움"]
     assert len(env.created_batches) == batches_before + 1
     created = env.created_batches[-1]
@@ -1178,6 +1183,8 @@ def test_image_fetch_failure_is_retried_with_base64(env, base64_images):
         )
     )
     assert result["sent"] == 1 and result["base64_retry_requests"] == 0
+    assert result["base64_context_s3_key"] is None
+    assert result["text_context_key"] == TEXT_KEY
     assert [c["title"] for c in env.posted[-1]] == ["이미지실패"]
     assert len(env.created_batches) == batches_before + 1
 
