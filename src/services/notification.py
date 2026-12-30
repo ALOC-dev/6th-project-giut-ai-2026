@@ -44,6 +44,11 @@ MAX_ERROR_MESSAGE_CHARS = 2_000
 MAX_FAILURE_CHARS = 500  # 수집 실패 내용 한 건의 최대 길이
 MAX_STACK_FRAMES = 20  # 예외가 발생한 쪽부터 담을 호출 스택 수
 
+STAGE_NAMES = ("text", "image", "image_base64")  # 실행 순서
+# 합친 알림에서 상태 코드가 없는 단계의 표시
+NOT_SENT = "전송 없음"  # 보낼 게시물이 없었음
+UNKNOWN_STATUS = "확인 안 됨"  # 결과를 읽지 못했거나 아직 끝나지 않음 (별도 알림일 수 있음)
+
 _sns_client = boto3.client(
     "sns",
     region_name=settings.AWS_REGION,
@@ -68,12 +73,9 @@ def _to_json(content: dict) -> str:
     return text
 
 
-def format_response(
-    backend_response: dict, log_uris: list[str], counts: dict[str, int] | None = None
-) -> str:
-    """백엔드 응답(status_code, body)에 처리 건수(counts)와 로그 파일 위치(log_files)를 더한 JSON"""
-    # 본문이 길어도 건수가 먼저 보이도록 앞에 둠
-    content = {**(counts or {}), **backend_response, "log_files": log_uris}
+def format_response(content: dict, log_uris: list[str]) -> str:
+    """백엔드 응답 내용(상태 코드, 처리 건수, body)에 로그 파일 위치(log_files)를 더한 JSON"""
+    content = {**content, "log_files": log_uris}
     message = _to_json(content)
     if len(message.encode("utf-8")) > SNS_MAX_MESSAGE_BYTES:
         # 여러 단계의 응답을 합치면 한 줄 JSON도 제한을 넘을 수 있음
@@ -128,20 +130,20 @@ def _publish(topic_setting: str, subject: str, message: str) -> bool:
     return True
 
 
-def _publish_response(
+def _publish_error_response(
     backend_response: dict, log_uris: list[str], counts: dict[str, int] | None = None
 ) -> bool:
-    """백엔드 응답을 상태 코드에 맞는 토픽으로 발행 (4xx/5xx는 실패)"""
-    status_code = backend_response["status_code"]
-    failed = status_code >= 400
-    subject = f"[giut-ai] {'Failure' if failed else 'Success'}: backend response {status_code}"
+    """백엔드의 오류 응답(4xx/5xx)을 실패로 발행"""
+    subject = f"[giut-ai] Failure: backend response {backend_response['status_code']}"
     if counts:
-        subject += f" (success {counts['success_count']}, failed {counts['failed_count']})"
-    return _publish(
-        "SNS_ON_FAILURE_ARN" if failed else "SNS_ON_SUCCESS_ARN",
-        subject,
-        format_response(backend_response, log_uris, counts),
-    )
+        subject += _count_text(counts)
+    # 본문이 길어도 건수가 먼저 보이도록 앞에 둠
+    content = {**(counts or {}), **backend_response}
+    return _publish("SNS_ON_FAILURE_ARN", subject, format_response(content, log_uris))
+
+
+def _count_text(counts: dict[str, int]) -> str:
+    return f" (success {counts['success_count']}, failed {counts['failed_count']})"
 
 
 def _publish_failures(
@@ -208,8 +210,16 @@ def _hand_over(context_key: str, stage: dict, next_context_key: str) -> bool:
         return False
 
 
+def _stage_name(context_key: str | None, text_context_key: str | None) -> str:
+    if not text_context_key or context_key == text_context_key:
+        return "text"
+    if context_key == image_batch_context_key(text_context_key):
+        return "image"
+    return "image_base64"
+
+
 def _load_previous_stages(
-    text_context_key: str | None, context_key: str
+    text_context_key: str | None, context_key: str | None
 ) -> dict[str, dict]:
     """마지막 단계에서 합칠 앞 단계들의 보관된 결과 (컨텍스트 키 → 결과)
 
@@ -232,16 +242,70 @@ def _load_previous_stages(
     return stages
 
 
-def _merge_responses(responses: list[dict]) -> dict:
-    """단계별 백엔드 성공 응답을 하나로 합침 (body 목록을 이어 붙임)"""
-    if len(responses) == 1:
-        return responses[0]
-    body = []
-    for response in responses:
-        content = response.get("body")
-        if content is not None:
-            body.extend(content if isinstance(content, list) else [content])
-    return {"status_code": responses[-1]["status_code"], "body": body}
+def _is_accepted(stage: dict) -> bool:
+    status_code = stage["status_code"]
+    return isinstance(status_code, int) and status_code < 400
+
+
+def _merge_bodies(stages: list[dict]) -> object:
+    """백엔드가 받아들인 단계들의 응답 본문을 하나로 합침 (목록은 이어 붙임)"""
+    if len(stages) == 1:
+        return stages[0].get("body")
+    merged = []
+    for stage in stages:
+        body = stage.get("body")
+        if body is not None:
+            merged.extend(body if isinstance(body, list) else [body])
+    return merged
+
+
+def _finish_stage(
+    stage: dict,
+    context_key: str | None,
+    text_context_key: str | None,
+    next_context_key: str | None,
+) -> None:
+    """단계 결과를 다음 단계에 맡기거나, 마지막 단계면 앞 단계 결과와 합쳐 성공으로 알림
+
+    stage: status_code(전송하지 않았거나 예외로 끝났으면 설명 문자열), success_count, failed_count,
+        body(백엔드가 받아들인 경우만), log_files
+    등록된 게시물이 있는 단계가 하나도 없으면 발행하지 않음 (실패는 따로 알림)
+    """
+    if next_context_key:
+        if _hand_over(context_key, stage, next_context_key):
+            return
+        # 합쳐 줄 실행이 없으므로 이번 단계 결과만 바로 알림
+        previous, pending_keys = {}, [context_key]
+    else:
+        previous = _load_previous_stages(text_context_key, context_key)
+        pending_keys = list(previous)
+
+    name = _stage_name(context_key, text_context_key)
+    stages = {_stage_name(key, text_context_key): value for key, value in previous.items()}
+    stages[name] = stage
+
+    # 이번 단계까지(다음 단계가 있으면 그 단계까지) 실행됐어야 하는데 결과가 없으면 확인 안 됨으로 표시
+    status_codes = {"text_status_code": NOT_SENT, "image_status_code": NOT_SENT}
+    for expected in STAGE_NAMES[: STAGE_NAMES.index(name) + 1 + bool(next_context_key)]:
+        known = stages.get(expected)
+        status_codes[f"{expected}_status_code"] = (
+            known["status_code"] if known else UNKNOWN_STATUS
+        )
+    counts = {
+        key: sum(value[key] for value in stages.values())
+        for key in ("success_count", "failed_count")
+    }
+    accepted = [value for value in stages.values() if _is_accepted(value)]
+    if not accepted or _publish(
+        "SNS_ON_SUCCESS_ARN",
+        f"[giut-ai] Success: backend response{_count_text(counts)}",
+        format_response(
+            {**status_codes, **counts, "body": _merge_bodies(accepted)},
+            [uri for value in stages.values() for uri in value["log_files"]],
+        ),
+    ):
+        for key in pending_keys:
+            clear_pending_result(key)
 
 
 def _notify_backend_response(result: dict, log_uris: list[str]) -> None:
@@ -249,7 +313,7 @@ def _notify_backend_response(result: dict, log_uris: list[str]) -> None:
 
     - 다음 단계가 남았으면 이번 결과를 보관만 하고, 마지막 단계에서 합쳐 성공으로 발행
     - 백엔드가 거부한 응답(400, 422 등)은 수동 조치가 필요하므로 기다리지 않고 바로 실패로 발행
-      (합친 알림에는 실패 건수로만 포함)
+      (합친 알림에는 상태 코드와 실패 건수로만 포함)
     """
     response = result.get("backend_response")
     if response is None and "sent" not in result:
@@ -258,32 +322,52 @@ def _notify_backend_response(result: dict, log_uris: list[str]) -> None:
         "success_count": result.get("sent", 0),
         "failed_count": result.get("failed", 0) + result.get("rejected", 0),
     }
-    if response is not None and response["status_code"] >= 400:
-        _publish_response(response, log_uris, counts)
-        response = None
-
-    context_key = result.get("context_s3_key")
-    stage = {**counts, "response": response, "log_files": log_uris}
-    next_context_key = result.get("image_context_s3_key") or result.get(
-        "base64_context_s3_key"
+    stage = {
+        "status_code": response["status_code"] if response else NOT_SENT,
+        **counts,
+        "log_files": log_uris,
+    }
+    if _is_accepted(stage):
+        stage["body"] = response.get("body")
+    elif response:
+        _publish_error_response(response, log_uris, counts)
+    _finish_stage(
+        stage,
+        result.get("context_s3_key"),
+        result.get("text_context_key"),
+        result.get("image_context_s3_key") or result.get("base64_context_s3_key"),
     )
-    if next_context_key:
-        if _hand_over(context_key, stage, next_context_key):
-            return
-        # 합쳐 줄 실행이 없으므로 이번 단계 결과만 바로 알림
-        stages, pending_keys = [stage], [context_key]
-    else:
-        previous = _load_previous_stages(result.get("text_context_key"), context_key)
-        stages, pending_keys = [*previous.values(), stage], list(previous)
 
-    responses = [stage["response"] for stage in stages if stage["response"]]
-    if not responses or _publish_response(
-        _merge_responses(responses),
-        [uri for stage in stages for uri in stage["log_files"]],
-        {key: sum(stage[key] for stage in stages) for key in counts},
-    ):
-        for key in pending_keys:
-            clear_pending_result(key)
+
+def _notify_failed_stage(exc: Exception, log_uris: list[str]) -> None:
+    """재시도까지 모두 실패한 단계를 합친 알림에 반영 (이미 등록된 앞 단계의 결과가 빠지지 않도록)"""
+    context_key = getattr(exc, "context_s3_key", None)
+    if not context_key:
+        return  # 배치 결과를 처리하던 실행이 아님
+    batch_doc = load_batch_context_if_exists(context_key) or {}
+    if batch_doc.get("processed_at"):
+        return
+    failed_count = getattr(exc, "failed_count", None)
+    if failed_count is None:
+        # 백엔드 전송 전에 실패: 다음 단계로 넘긴 페이지를 뺀 전체
+        failed_count = len(batch_doc.get("contexts", {})) - len(
+            batch_doc.get("base64_custom_ids", [])
+        )
+    _finish_stage(
+        {
+            "status_code": (
+                exc.response.status_code
+                if isinstance(exc, BackendResponseError)
+                else f"실패 ({type(exc).__name__})"
+            ),
+            "success_count": 0,
+            "failed_count": failed_count,
+            "log_files": log_uris,
+        },
+        context_key,
+        batch_doc.get("text_context_key"),
+        batch_doc.get("image_context_s3_key") or batch_doc.get("base64_context_s3_key"),
+    )
 
 
 def _notify_failed_pages(result: dict, log_uris: list[str]) -> None:
@@ -356,8 +440,13 @@ def notify_error(
     try:
         if not _is_last_attempt(lambda_context):
             return False
+        try:
+            _notify_failed_stage(exc, log_uris)
+        except Exception:
+            # 실패 알림은 그대로 보냄
+            logger.exception("실패한 단계를 합친 알림에 반영하지 못함")
         if isinstance(exc, BackendResponseError):
-            return _publish_response(summarize_response(exc.response), log_uris)
+            return _publish_error_response(summarize_response(exc.response), log_uris)
         return _publish(
             "SNS_ON_FAILURE_ARN",
             f"[giut-ai] Failure: {type(exc).__name__}"[:MAX_SUBJECT_CHARS],

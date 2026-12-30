@@ -13,6 +13,7 @@ from config.settings import settings
 from llm import batch_webhooks
 from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
 from services import notification
+from services.backend_client import BackendResponseError
 from services.batch import jobs as batch_jobs
 from services.batch import output as batch_output
 from services.pipeline import (
@@ -1318,9 +1319,10 @@ def test_text_and_image_stages_send_one_mail(env, mails):
     ((topic, message),) = mails
     assert topic == "success"
     assert message == {
+        "text_status_code": 201,
+        "image_status_code": 201,
         "success_count": 3,
         "failed_count": 0,
-        "status_code": 201,
         "body": [{"message": "등록됨"}, {"message": "등록됨"}],
         "log_files": [f"s3://logs/{TEXT_KEY}", f"s3://logs/{IMAGE_KEY}"],
     }
@@ -1357,6 +1359,26 @@ def test_image_stage_retry_still_merges_text_result(env, mails):
     _run_stage(image_stage.process_image_batch_results, output, IMAGE_KEY)
     ((topic, message),) = mails
     assert topic == "success" and message["success_count"] == 3
+
+
+def test_final_image_stage_failure_is_merged_with_text_success(env, mails, monkeypatch):
+    """배치 처리에서 난 예외만으로 어느 단계가 몇 건 실패했는지 알림에 담음"""
+    monkeypatch.setattr(notification, "_is_last_attempt", lambda context: True)
+    _run_text_stage(env)
+    metadata = {"request_type": "image", "context_s3_key": IMAGE_KEY}
+    env.add_batch("b-image", metadata, jsonl(_image_lines(env, "uos-1", "uos-2")))
+    env.post_error = BackendResponseError("x", response=_response(503, b"down"))
+
+    with pytest.raises(BackendResponseError) as raised:
+        asyncio.run(dispatcher.process_completed_batch("b-image", "image"))
+    assert notification.notify_error(raised.value, {}, None, [])
+
+    messages = dict(mails)
+    assert messages["failure"]["status_code"] == 503
+    success = messages["success"]
+    assert (success["text_status_code"], success["image_status_code"]) == (201, 503)
+    assert (success["success_count"], success["failed_count"]) == (1, 2)
+    assert _pending_keys(env) == []
 
 
 # ---------- 배치 사용량 기록 ----------

@@ -179,6 +179,7 @@ async def process_image_batch_results(
     failed: dict[str, str] = {}
     competitions = merge_image_batch_results(merge_contexts, merge_outputs, failed)
 
+    batch_doc["failed"] = failed
     sent = await post_once(context_s3_key, batch_doc, competitions)
     if competitions and sent:
         logger.info(
@@ -188,7 +189,6 @@ async def process_image_batch_results(
         )
     elif not competitions:
         logger.info("이미지 단계에서 전송할 공모전이 없음 (페이지 %d건)", len(page_contexts))
-    batch_doc["failed"] = failed
     await mark_processed(context_s3_key, batch_doc)
     report_failures("이미지", context_s3_key, failed)
     log_batch_usage(

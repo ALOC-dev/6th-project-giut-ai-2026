@@ -88,6 +88,10 @@ async def process_completed_batch(
         )
     try:
         return await _process_batch(batch, request_type, context_s3_key)
+    except Exception as exc:
+        # 최종 실패 시 어느 단계의 실패인지 알림에서 알 수 있도록 표시 (services.notification)
+        exc.context_s3_key = context_s3_key
+        raise
     finally:
         try:
             await asyncio.to_thread(release_processing_lock, context_s3_key)

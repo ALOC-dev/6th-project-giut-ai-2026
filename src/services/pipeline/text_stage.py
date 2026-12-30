@@ -142,6 +142,7 @@ async def process_text_batch_results(
         batch_doc["image_context_s3_key"] = image_context_s3_key
         await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
 
+    batch_doc["failed"] = failed
     sent = await post_once(context_s3_key, batch_doc, competitions)
     if competitions and sent:
         logger.info(
@@ -160,7 +161,6 @@ async def process_text_batch_results(
     source_states = batch_doc.get("source_states")
     if source_states:
         await asyncio.to_thread(save_collector_state, source_states)
-    batch_doc["failed"] = failed
     await mark_processed(context_s3_key, batch_doc)
     report_failures("텍스트", context_s3_key, failed)
     # 처리 완료 표시 후 기록해야 재처리 시 중복 기록되지 않음

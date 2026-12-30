@@ -175,8 +175,10 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
                 post_competitions, competitions, settings.X_AI_API_KEY
             )
             batch_doc["backend_response"] = summarize_response(response)
-        except requests.HTTPError as exc:
-            if not is_permanent_error(exc):
+        except Exception as exc:
+            if not isinstance(exc, requests.HTTPError) or not is_permanent_error(exc):
+                # 최종 실패 시 알림에 담을 건수 (전송하지 못한 공모전 + 추출에 실패한 페이지)
+                exc.failed_count = len(competitions) + len(batch_doc.get("failed", {}))
                 raise
             logger.error(
                 "백엔드가 요청을 거부함 (%s), 재시도 중단하고 컨텍스트에 기록: %s",

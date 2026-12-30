@@ -187,7 +187,7 @@ python scripts/build_lambda.py
 - **배포용 액세스 키:** GitHub Actions가 사용하는 키. 대상 함수에 대한 `lambda:UpdateFunctionCode`·`lambda:GetFunctionConfiguration` 권한이 필요합니다.
 - **EventBridge:** 한국 시간 00시와 12시에 호출. EventBridge Scheduler를 사용하면 대상 입력을 `{"scheduled_time": "<aws.scheduler.scheduled-time>"}`로 지정합니다.
 - **API Gateway:** `POST /webhook/openai/text`와 `POST /webhook/openai/images`를 Lambda 프록시 통합으로 연결
-- **SNS:** 성공·실패 알림을 받을 토픽. ARN을 `SNS_ON_SUCCESS_ARN`과 `SNS_ON_FAILURE_ARN`에 설정합니다. 백엔드 전송은 텍스트·이미지 단계마다 하지만 성공 알림은 마지막 단계가 끝난 뒤 응답과 성공/실패 수를 합쳐 한 번만 보냅니다. 새 게시물이 없는 정기 수집은 성공으로 알립니다. 백엔드가 4xx/5xx로 응답한 경우는 실패로 알립니다. 수집·추출에 실패한 게시물은 나머지 게시물의 전송 결과와 별도로 실패로 알립니다. 예외로 끝난 실행은 Lambda 재시도(기본 2회)까지 모두 실패했을 때 한 번만 알립니다. 재시도 횟수를 바꾸면 `src/services/notification.py`의 `MAX_INVOKE_ATTEMPTS`도 함께 수정합니다.
+- **SNS:** 성공·실패 알림을 받을 토픽. ARN을 `SNS_ON_SUCCESS_ARN`과 `SNS_ON_FAILURE_ARN`에 설정합니다. 백엔드 전송은 텍스트·이미지 단계마다 하지만 성공 알림은 마지막 단계가 끝난 뒤 단계별 상태 코드, 성공/실패 수, 합친 응답을 담아 한 번만 보냅니다. 뒤 단계가 재시도까지 모두 실패해도 앞 단계에서 등록된 결과는 성공으로 알립니다. 새 게시물이 없는 정기 수집은 성공으로 알립니다. 백엔드가 4xx/5xx로 응답한 경우는 실패로 알립니다. 수집·추출에 실패한 게시물은 나머지 게시물의 전송 결과와 별도로 실패로 알립니다. 예외로 끝난 실행은 Lambda 재시도(기본 2회)까지 모두 실패했을 때 한 번만 알립니다. 재시도 횟수를 바꾸면 `src/services/notification.py`의 `MAX_INVOKE_ATTEMPTS`도 함께 수정합니다.
 - **비동기 호출 대상:** 실패 시 대상만 `SNS_ON_FAILURE_ARN`과 같은 토픽으로 설정합니다. import 오류, 제한시간 초과, 메모리 부족, S3 장애처럼 코드에서 알릴 수 없는 실패를 받기 위한 것입니다. 성공 시 대상은 설정하지 않습니다.
 - **실패 토픽의 구독 필터:** 코드에서 이미 알린 실패가 중복으로 오지 않도록, 구독의 필터 정책 범위를 메시지 본문(`MessageBody`)으로 하고 아래 정책을 설정합니다.
 

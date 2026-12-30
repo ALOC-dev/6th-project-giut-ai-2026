@@ -138,15 +138,16 @@ def test_handler_publishes_response_with_log_files(sns, s3, monkeypatch):
 
     (call,) = sns.published
     assert call["TopicArn"] == SUCCESS_TOPIC
-    assert call["Subject"] == "[giut-ai] Success: backend response 201 (success 2, failed 1)"
+    assert call["Subject"] == "[giut-ai] Success: backend response (success 2, failed 1)"
     # 핸들러 끝에서 저장되는 GPT 사용량 로그까지 포함하고, 이전 실행의 로그는 제외
     backend_key, usage_key = s3.keys
     assert "/backend_requests/" in backend_key and "/gpt_usage/" in usage_key
     assert call["Message"] == (
         "{\n"
+        '\t"text_status_code": 201,\n'
+        '\t"image_status_code": "전송 없음",\n'
         '\t"success_count": 2,\n'
         '\t"failed_count": 1,\n'
-        '\t"status_code": 201,\n'
         '\t"body": {\n'
         '\t\t"message": "등록됨",\n'
         '\t\t"ids": [\n\t\t\t1,\n\t\t\t2\n\t\t]\n'
@@ -590,7 +591,7 @@ def _collection_returning(monkeypatch, result):
 @pytest.mark.parametrize(
     "backend_response, topic, subject",
     [
-        (RESPONSE, SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 1, failed 0)"),
+        (RESPONSE, SUCCESS_TOPIC, "[giut-ai] Success: backend response (success 1, failed 0)"),
         (
             {"status_code": 422, "body": {"message": "잘못된 요청"}},
             FAILURE_TOPIC,
@@ -616,12 +617,9 @@ def test_schedule_notifies_response_processed_immediately(
 
     (call,) = sns.published
     assert (call["TopicArn"], call["Subject"]) == (topic, subject)
-    assert _message_json(call["Message"]) == {
-        "success_count": 1 - rejected,
-        "failed_count": rejected,
-        **backend_response,
-        "log_files": [],
-    }
+    message = _message_json(call["Message"])
+    assert message["body"] == backend_response["body"]
+    assert (message["success_count"], message["failed_count"]) == (1 - rejected, rejected)
 
 
 def test_schedule_submitting_batch_is_not_notified(sns, s3, monkeypatch):
@@ -766,7 +764,7 @@ def test_partial_failure_sends_success_and_failed_pages_separately(
     main.lambda_handler(EVENT, CONTEXT)
 
     assert [(call["TopicArn"], call["Subject"]) for call in sns.published] == [
-        (SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 3, failed 2)"),
+        (SUCCESS_TOPIC, "[giut-ai] Success: backend response (success 3, failed 2)"),
         (FAILURE_TOPIC, "[giut-ai] Failure: extraction (failed 2)"),
     ]
     success, failure = (_message_json(call["Message"]) for call in sns.published)
@@ -849,6 +847,11 @@ def _sent_mails(sns) -> list[tuple[str, str]]:
     return [(call["TopicArn"], call["Subject"]) for call in sns.published]
 
 
+def _status_codes(message: dict) -> dict:
+    suffix = "_status_code"
+    return {k.removesuffix(suffix): v for k, v in message.items() if k.endswith(suffix)}
+
+
 def test_text_and_image_results_are_sent_in_one_mail(sns, fake_attempt_s3):
     notification.notify_result(_text_result([1, 2], failed=1), ["s3://text"])
     assert sns.published == []
@@ -856,12 +859,13 @@ def test_text_and_image_results_are_sent_in_one_mail(sns, fake_attempt_s3):
     notification.notify_result(_image_result([3]), ["s3://image"])
 
     assert _sent_mails(sns) == [
-        (SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 3, failed 1)")
+        (SUCCESS_TOPIC, "[giut-ai] Success: backend response (success 3, failed 1)")
     ]
     assert _message_json(sns.published[0]["Message"]) == {
+        "text_status_code": 201,
+        "image_status_code": 201,
         "success_count": 3,
         "failed_count": 1,
-        "status_code": 201,
         "body": [{"id": 1}, {"id": 2}, {"id": 3}],
         "log_files": ["s3://text", "s3://image"],
     }
@@ -876,14 +880,17 @@ def test_base64_retry_result_is_included(sns, fake_attempt_s3):
     notification.notify_result(_base64_result([3]), [])
 
     (call,) = sns.published
-    assert _message_json(call["Message"])["body"] == [{"id": 1}, {"id": 2}, {"id": 3}]
+    message = _message_json(call["Message"])
+    assert message["body"] == [{"id": 1}, {"id": 2}, {"id": 3}]
+    # base64 재시도 단계의 상태 코드는 실행된 경우에만 표시
+    assert _status_codes(message) == {"text": 201, "image": 201, "image_base64": 201}
     assert fake_attempt_s3.objects == {}
 
 
 def test_text_result_without_image_stage_is_sent_immediately(sns):
     notification.notify_result(_text_result([1], has_image=False), [])
     assert _sent_mails(sns) == [
-        (SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 1, failed 0)")
+        (SUCCESS_TOPIC, "[giut-ai] Success: backend response (success 1, failed 0)")
     ]
 
 
@@ -897,6 +904,10 @@ def test_one_stage_without_response(sns, text_ids, image_ids):
     message = _message_json(call["Message"])
     assert message["body"] == [{"id": 1}]
     assert (message["success_count"], message["failed_count"]) == (1, 2)
+    assert _status_codes(message) == {
+        "text": 201 if text_ids else "전송 없음",
+        "image": 201 if image_ids else "전송 없음",
+    }
 
 
 def test_no_mail_when_no_stage_sent_anything(sns, fake_attempt_s3):
@@ -913,15 +924,20 @@ def test_rejection_is_sent_immediately_and_counted_in_merged_mail(sns):
 
     notification.notify_result(_image_result([3]), [])
     assert _sent_mails(sns)[1:] == [
-        (SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 1, failed 2)")
+        (SUCCESS_TOPIC, "[giut-ai] Success: backend response (success 1, failed 2)")
     ]
-    assert _message_json(sns.published[1]["Message"])["body"] == [{"id": 3}]
+    message = _message_json(sns.published[1]["Message"])
+    assert message["body"] == [{"id": 3}]
+    assert _status_codes(message) == {"text": 422, "image": 201}
 
 
 def test_text_result_is_sent_if_image_stage_finished_first(sns):
     batch_context.save_batch_context(IMAGE_KEY, {"processed_at": "2026-12-30T01:00:00"})
     notification.notify_result(_text_result([1]), [])
     assert [topic for topic, _ in _sent_mails(sns)] == [SUCCESS_TOPIC]
+    # 이미지 단계 결과는 이미 다른 메일로 알림
+    message = _message_json(sns.published[0]["Message"])
+    assert _status_codes(message) == {"text": 201, "image": "확인 안 됨"}
 
 
 @pytest.mark.parametrize("operation", ["get_object", "put_object"])
@@ -977,7 +993,7 @@ def test_failed_pages_are_sent_without_waiting_for_image_stage(sns):
 
     notification.notify_result(_image_result([2]), [])
     assert _sent_mails(sns)[1:] == [
-        (SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 2, failed 1)")
+        (SUCCESS_TOPIC, "[giut-ai] Success: backend response (success 2, failed 1)")
     ]
 
 
@@ -987,10 +1003,11 @@ def test_last_stage_rejection_still_sends_earlier_success(sns, fake_attempt_s3):
 
     assert _sent_mails(sns) == [
         (FAILURE_TOPIC, "[giut-ai] Failure: backend response 400 (success 0, failed 2)"),
-        (SUCCESS_TOPIC, "[giut-ai] Success: backend response 201 (success 1, failed 2)"),
+        (SUCCESS_TOPIC, "[giut-ai] Success: backend response (success 1, failed 2)"),
     ]
     merged = _message_json(sns.published[1]["Message"])
     assert merged["body"] == [{"id": 1}]
+    assert _status_codes(merged) == {"text": 201, "image": 400}
     assert merged["log_files"] == ["s3://text", "s3://image"]
     assert fake_attempt_s3.objects == {}
 
@@ -1024,7 +1041,7 @@ def test_other_window_results_are_not_mixed(sns):
     assert _message_json(call["Message"])["body"] == [{"id": 1}, {"id": 2}]
     # 아직 이미지 단계가 끝나지 않은 다른 구간의 결과는 그대로 남음
     pending = pending_results.load_pending_result("ctx/20261229T0000.json")
-    assert pending["response"]["body"] == [{"id": 9}]
+    assert pending["body"] == [{"id": 9}]
 
 
 def test_pending_results_are_kept_if_publish_fails(sns):
@@ -1034,7 +1051,7 @@ def test_pending_results_are_kept_if_publish_fails(sns):
 
     assert sns.published == []
     pending = pending_results.load_pending_result(TEXT_KEY)
-    assert pending["response"]["body"] == [{"id": 1}]
+    assert pending["body"] == [{"id": 1}]
 
 
 def test_pending_delete_failure_does_not_affect_mail(sns, fake_attempt_s3, monkeypatch):
@@ -1057,7 +1074,7 @@ def test_merges_bodies_that_are_not_lists(sns):
     (call,) = sns.published
     message = _message_json(call["Message"])
     assert message["body"] == [{"message": "등록됨"}, "OK"]
-    assert message["status_code"] == 200
+    assert _status_codes(message) == {"text": 201, "image": 200}
 
 
 def test_pending_results_are_stored_apart_from_contexts(fake_attempt_s3, monkeypatch):
@@ -1181,9 +1198,15 @@ def test_load_failure_in_last_stage_keeps_unread_result(sns, fake_attempt_s3, mo
     restore()
 
     (call,) = sns.published
-    assert _message_json(call["Message"])["body"] == [{"id": 2}, {"id": 3}]
+    message = _message_json(call["Message"])
+    assert message["body"] == [{"id": 2}, {"id": 3}]
+    assert _status_codes(message) == {
+        "text": "확인 안 됨",
+        "image": 201,
+        "image_base64": 201,
+    }
     pending = pending_results.load_pending_result(TEXT_KEY)
-    assert pending["response"]["body"] == [{"id": 1}]
+    assert pending["body"] == [{"id": 1}]
     assert pending_results.load_pending_result(IMAGE_KEY) is None
 
 
@@ -1195,7 +1218,7 @@ def test_unread_result_is_kept_if_no_mail_was_sent(sns, fake_attempt_s3, monkeyp
 
     assert sns.published == []
     pending = pending_results.load_pending_result(TEXT_KEY)
-    assert pending["response"]["body"] == [{"id": 1}]
+    assert pending["body"] == [{"id": 1}]
 
 
 def test_result_saved_while_last_stage_is_sending_is_not_deleted(
@@ -1223,6 +1246,91 @@ def test_merges_response_without_body(sns):
     (call,) = sns.published
     message = _message_json(call["Message"])
     assert message["body"] == [{"id": 2}] and message["success_count"] == 2
+
+
+def _fail_stage(context_key, doc, error, failed_count=None):
+    """context_key 단계가 마지막 시도까지 예외로 끝난 상황"""
+    batch_context.save_batch_context(context_key, doc)
+    error.context_s3_key = context_key
+    if failed_count is not None:
+        error.failed_count = failed_count
+    return notification.notify_error(error, EVENT, CONTEXT, [f"s3://{context_key}"])
+
+
+def _backend_error(status_code):
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = b'{"message": "error"}'
+    return backend_client.BackendResponseError("x", response=response)
+
+
+IMAGE_DOC = {
+    "text_context_key": TEXT_KEY,
+    "contexts": {"p-1": {}, "p-2": {}, "p-3": {}},
+}
+
+
+@pytest.mark.parametrize(
+    "error, failed_count, status, expected_failed",
+    [
+        (_backend_error(503), 2, 503, 2),
+        # 전송 전에 실패해 건수를 모르면 그 단계의 전체 페이지
+        (RuntimeError("openai down"), None, "실패 (RuntimeError)", 3),
+    ],
+)
+def test_final_image_failure_sends_earlier_success(
+    sns, error, failed_count, status, expected_failed
+):
+    """이미지 단계가 최종 실패해도 이미 등록된 텍스트 결과를 알림"""
+    notification.notify_result(_text_result([1]), ["s3://text"])
+    assert _fail_stage(IMAGE_KEY, IMAGE_DOC, error, failed_count) is True
+
+    assert sorted(topic for topic, _ in _sent_mails(sns)) == [FAILURE_TOPIC, SUCCESS_TOPIC]
+    (call,) = [c for c in sns.published if c["TopicArn"] == SUCCESS_TOPIC]
+    assert _message_json(call["Message"]) == {
+        "text_status_code": 201,
+        "image_status_code": status,
+        "success_count": 1,
+        "failed_count": expected_failed,
+        "body": [{"id": 1}],
+        "log_files": ["s3://text", f"s3://{IMAGE_KEY}"],
+    }
+    assert pending_results.load_pending_result(TEXT_KEY) is None
+
+
+def test_failure_before_last_attempt_keeps_pending_result(sns, attempt_store):
+    notification.notify_result(_text_result([1]), [])
+    assert _fail_stage(IMAGE_KEY, IMAGE_DOC, _backend_error(503)) is False
+    assert sns.published == []
+    assert pending_results.load_pending_result(TEXT_KEY) is not None
+
+
+def test_final_text_failure_is_shown_in_image_mail(sns):
+    """이미지 배치를 제출한 뒤 텍스트 단계가 최종 실패한 경우"""
+    doc = {"image_context_s3_key": IMAGE_KEY, "contexts": {"p-1": {}}}
+    _fail_stage(TEXT_KEY, doc, _backend_error(500), 1)
+    notification.notify_result(_image_result([2]), [])
+
+    assert [topic for topic, _ in _sent_mails(sns)] == [FAILURE_TOPIC, SUCCESS_TOPIC]
+    message = _message_json(sns.published[1]["Message"])
+    assert _status_codes(message) == {"text": 500, "image": 201}
+    assert (message["success_count"], message["failed_count"]) == (1, 1)
+
+
+def test_final_failure_without_earlier_success_sends_only_failure(sns):
+    _fail_stage(TEXT_KEY, {"contexts": {"p-1": {}}}, _backend_error(500), 1)
+    assert [topic for topic, _ in _sent_mails(sns)] == [FAILURE_TOPIC]
+
+
+def test_failure_mail_is_sent_even_if_stage_doc_cannot_be_read(
+    sns, fake_attempt_s3, monkeypatch
+):
+    def denied(**kwargs):
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+
+    monkeypatch.setattr(fake_attempt_s3, "get_object", denied)
+    assert _fail_stage(IMAGE_KEY, IMAGE_DOC, _backend_error(503)) is True
+    assert [topic for topic, _ in _sent_mails(sns)] == [FAILURE_TOPIC]
 
 
 # ---------- 저장된 로그 위치 ----------
