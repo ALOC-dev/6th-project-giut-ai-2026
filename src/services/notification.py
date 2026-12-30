@@ -23,12 +23,15 @@ from botocore.config import Config
 from config.settings import settings
 from services.backend_client import BackendResponseError
 from services.pipeline.finalize import summarize_response
-from storage.batch_context import load_batch_context_if_exists
+from storage.batch_context import (
+    image_batch_context_key,
+    load_batch_context_if_exists,
+)
 from storage.failed_attempts import clear_failed_attempts, record_failed_attempt
 from storage.pending_results import (
-    clear_pending_results,
-    load_pending_results,
-    save_pending_results,
+    clear_pending_result,
+    load_pending_result,
+    save_pending_result,
 )
 
 logger = logging.getLogger(__name__)
@@ -188,14 +191,56 @@ def _is_processed(context_s3_key: str) -> bool:
     return bool((load_batch_context_if_exists(context_s3_key) or {}).get("processed_at"))
 
 
+def _hand_over(context_key: str, stage: dict, next_context_key: str) -> bool:
+    """이번 단계 결과를 보관해 마지막 단계의 메일에 맡김 (반환값: 맡겼는지, False면 바로 알려야 함)
+
+    다음 단계는 처리 완료를 기록한 뒤에 보관된 결과를 읽으므로, 보관한 뒤에 완료 여부를 확인해야
+    거의 동시에 끝나도 결과가 빠지지 않음 (드물게 양쪽 메일에 모두 담길 수는 있음)
+    """
+    try:
+        save_pending_result(context_key, stage)
+        if not _is_processed(next_context_key):
+            return True
+        # 다음 단계가 이미 끝났어도 보관한 결과가 없어졌으면 합친 메일로 보낸 것
+        return load_pending_result(context_key) is None
+    except Exception:
+        logger.exception("처리 결과 보관 실패, 바로 알림: %s", context_key)
+        return False
+
+
+def _load_previous_stages(
+    text_context_key: str | None, context_key: str
+) -> dict[str, dict]:
+    """마지막 단계에서 합칠 앞 단계들의 보관된 결과 (컨텍스트 키 → 결과)
+
+    보관된 결과가 없는 단계는 제외 (뒤늦게 보관되면 그 단계가 직접 알리고 지움)
+    """
+    if not text_context_key:
+        return {}
+    stages = {}
+    for key in (text_context_key, image_batch_context_key(text_context_key)):
+        if key == context_key:
+            break
+        try:
+            stage = load_pending_result(key)
+        except Exception:
+            # 읽지 못한 단계는 지우지 않고 남겨 두고, 나머지 결과는 알림
+            logger.exception("보관한 처리 결과 로드 실패, 합친 알림에서 제외: %s", key)
+            continue
+        if stage:
+            stages[key] = stage
+    return stages
+
+
 def _merge_responses(responses: list[dict]) -> dict:
     """단계별 백엔드 성공 응답을 하나로 합침 (body 목록을 이어 붙임)"""
     if len(responses) == 1:
         return responses[0]
     body = []
     for response in responses:
-        content = response["body"]
-        body.extend(content if isinstance(content, list) else [content])
+        content = response.get("body")
+        if content is not None:
+            body.extend(content if isinstance(content, list) else [content])
     return {"status_code": responses[-1]["status_code"], "body": body}
 
 
@@ -217,27 +262,19 @@ def _notify_backend_response(result: dict, log_uris: list[str]) -> None:
         _publish_response(response, log_uris, counts)
         response = None
 
-    text_context_key = result.get("text_context_key") or result.get("context_s3_key")
-    previous = []
-    if result.get("text_context_key"):
-        try:
-            previous = load_pending_results(text_context_key)
-        except Exception:
-            # 앞 단계 결과를 읽지 못해도 이번 단계 결과는 알림
-            logger.exception("보관한 처리 결과 로드 실패: %s", text_context_key)
-    stages = [*previous, {**counts, "response": response, "log_files": log_uris}]
-
+    context_key = result.get("context_s3_key")
+    stage = {**counts, "response": response, "log_files": log_uris}
     next_context_key = result.get("image_context_s3_key") or result.get(
         "base64_context_s3_key"
     )
     if next_context_key:
-        try:
-            # 다음 단계가 먼저 끝났으면 합쳐 줄 실행이 없으므로 여기서 바로 알림
-            if not _is_processed(next_context_key):
-                save_pending_results(text_context_key, stages)
-                return
-        except Exception:
-            logger.exception("처리 결과 보관 실패, 바로 알림: %s", text_context_key)
+        if _hand_over(context_key, stage, next_context_key):
+            return
+        # 합쳐 줄 실행이 없으므로 이번 단계 결과만 바로 알림
+        stages, pending_keys = [stage], [context_key]
+    else:
+        previous = _load_previous_stages(result.get("text_context_key"), context_key)
+        stages, pending_keys = [*previous.values(), stage], list(previous)
 
     responses = [stage["response"] for stage in stages if stage["response"]]
     if not responses or _publish_response(
@@ -245,8 +282,8 @@ def _notify_backend_response(result: dict, log_uris: list[str]) -> None:
         [uri for stage in stages for uri in stage["log_files"]],
         {key: sum(stage[key] for stage in stages) for key in counts},
     ):
-        if previous:
-            clear_pending_results(text_context_key)
+        for key in pending_keys:
+            clear_pending_result(key)
 
 
 def _notify_failed_pages(result: dict, log_uris: list[str]) -> None:

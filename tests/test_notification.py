@@ -1023,7 +1023,7 @@ def test_other_window_results_are_not_mixed(sns):
     (call,) = sns.published
     assert _message_json(call["Message"])["body"] == [{"id": 1}, {"id": 2}]
     # 아직 이미지 단계가 끝나지 않은 다른 구간의 결과는 그대로 남음
-    (pending,) = pending_results.load_pending_results("ctx/20261229T0000.json")
+    pending = pending_results.load_pending_result("ctx/20261229T0000.json")
     assert pending["response"]["body"] == [{"id": 9}]
 
 
@@ -1033,7 +1033,7 @@ def test_pending_results_are_kept_if_publish_fails(sns):
     notification.notify_result(_image_result([2]), [])
 
     assert sns.published == []
-    (pending,) = pending_results.load_pending_results(TEXT_KEY)
+    pending = pending_results.load_pending_result(TEXT_KEY)
     assert pending["response"]["body"] == [{"id": 1}]
 
 
@@ -1061,17 +1061,168 @@ def test_merges_bodies_that_are_not_lists(sns):
 
 
 def test_pending_results_are_stored_apart_from_contexts(fake_attempt_s3, monkeypatch):
-    """컨텍스트 문서를 덮어쓰지 않도록 별도 경로에 구간별로 저장"""
+    """컨텍스트 문서나 다른 단계의 결과를 덮어쓰지 않도록 별도 경로에 단계별로 저장"""
     monkeypatch.setattr(settings, "BATCH_CONTEXT_S3_PREFIX", "ctx")
-    assert pending_results.load_pending_results(TEXT_KEY) == []
+    assert pending_results.load_pending_result(TEXT_KEY) is None
 
-    stages = [{"success_count": 1, "failed_count": 0, "response": RESPONSE}]
-    pending_results.save_pending_results(TEXT_KEY, stages)
-    assert list(fake_attempt_s3.objects) == ["ctx/pending_results/20261230T0000.json"]
-    assert pending_results.load_pending_results(TEXT_KEY) == stages
+    stage = {"success_count": 1, "failed_count": 0, "response": RESPONSE}
+    pending_results.save_pending_result(TEXT_KEY, stage)
+    pending_results.save_pending_result(IMAGE_KEY, stage)
+    assert list(fake_attempt_s3.objects) == [
+        "ctx/pending_results/20261230T0000.json",
+        "ctx/pending_results/20261230T0000_image.json",
+    ]
+    assert pending_results.load_pending_result(TEXT_KEY) == stage
 
-    pending_results.clear_pending_results(TEXT_KEY)
+    pending_results.clear_pending_result(TEXT_KEY)
+    assert pending_results.load_pending_result(TEXT_KEY) is None
+    assert pending_results.load_pending_result(IMAGE_KEY) == stage
+
+
+def _finish_next_stage_around_save(monkeypatch, store, finish, *, before_save):
+    """텍스트 결과를 보관하기 직전 또는 직후에 다음 단계가 끝나는 상황을 재현"""
+    put_object = store.put_object
+
+    def put_with_race(**kwargs):
+        monkeypatch.setattr(store, "put_object", put_object)
+        if before_save:
+            finish()
+        put_object(**kwargs)
+        if not before_save:
+            finish()
+
+    monkeypatch.setattr(store, "put_object", put_with_race)
+
+
+def _mark_processed(context_key):
+    batch_context.save_batch_context(
+        context_key, {"processed_at": "2026-12-30T01:00:00"}
+    )
+
+
+@pytest.mark.parametrize(
+    "before_save, bodies",
+    [
+        # 이미지 단계가 텍스트 결과를 못 보고 끝남 → 각각 알림
+        (True, [[{"id": 2}], [{"id": 1}]]),
+        # 이미지 단계가 보관된 텍스트 결과를 합쳐 보냄 → 다시 보내지 않음
+        (False, [[{"id": 1}, {"id": 2}]]),
+    ],
+)
+def test_no_result_is_lost_when_stages_finish_together(
+    sns, fake_attempt_s3, monkeypatch, before_save, bodies
+):
+    def finish_image():
+        _mark_processed(IMAGE_KEY)
+        notification.notify_result(_image_result([2]), [])
+
+    _finish_next_stage_around_save(
+        monkeypatch, fake_attempt_s3, finish_image, before_save=before_save
+    )
+    notification.notify_result(_text_result([1]), [])
+
+    assert [_message_json(call["Message"])["body"] for call in sns.published] == bodies
+    assert not [key for key in fake_attempt_s3.objects if "pending_results" in key]
+
+
+def test_simultaneous_text_result_does_not_overwrite_image_result(
+    sns, fake_attempt_s3, monkeypatch
+):
+    """base64 재시도가 남은 이미지 단계와 텍스트 단계가 동시에 보관해도 둘 다 알림"""
+
+    def finish_image():
+        _mark_processed(IMAGE_KEY)
+        notification.notify_result(_image_result([2], has_base64=True), [])
+
+    _finish_next_stage_around_save(
+        monkeypatch, fake_attempt_s3, finish_image, before_save=True
+    )
+    notification.notify_result(_text_result([1]), [])
+    notification.notify_result(_base64_result([3]), [])
+
+    assert [_message_json(call["Message"])["body"] for call in sns.published] == [
+        [{"id": 1}],
+        [{"id": 2}, {"id": 3}],
+    ]
+    assert not [key for key in fake_attempt_s3.objects if "pending_results" in key]
+
+
+def _fail_loading(monkeypatch, store, name):
+    get_object = store.get_object
+
+    def denied(Bucket, Key):
+        if Key.endswith(f"/pending_results/{name}"):
+            raise ClientError({"Error": {"Code": "SlowDown"}}, "GetObject")
+        return get_object(Bucket=Bucket, Key=Key)
+
+    monkeypatch.setattr(store, "get_object", denied)
+    return lambda: monkeypatch.setattr(store, "get_object", get_object)
+
+
+def test_load_failure_in_image_stage_keeps_text_result(sns, fake_attempt_s3, monkeypatch):
+    """3단계 중 이미지 단계에서만 읽기가 실패해도 마지막 메일에 텍스트 결과가 남음"""
+    notification.notify_result(_text_result([1]), [])
+    restore = _fail_loading(monkeypatch, fake_attempt_s3, "20261230T0000.json")
+    notification.notify_result(_image_result([2], has_base64=True), [])
+    restore()
+    notification.notify_result(_base64_result([3]), [])
+
+    (call,) = sns.published
+    assert _message_json(call["Message"])["body"] == [{"id": 1}, {"id": 2}, {"id": 3}]
     assert fake_attempt_s3.objects == {}
+
+
+def test_load_failure_in_last_stage_keeps_unread_result(sns, fake_attempt_s3, monkeypatch):
+    """메일에 담기지 않은(읽지 못한) 결과는 남기고, 메일에 담은 결과만 지움"""
+    notification.notify_result(_text_result([1]), [])
+    notification.notify_result(_image_result([2], has_base64=True), [])
+    restore = _fail_loading(monkeypatch, fake_attempt_s3, "20261230T0000.json")
+    notification.notify_result(_base64_result([3]), [])
+    restore()
+
+    (call,) = sns.published
+    assert _message_json(call["Message"])["body"] == [{"id": 2}, {"id": 3}]
+    pending = pending_results.load_pending_result(TEXT_KEY)
+    assert pending["response"]["body"] == [{"id": 1}]
+    assert pending_results.load_pending_result(IMAGE_KEY) is None
+
+
+def test_unread_result_is_kept_if_no_mail_was_sent(sns, fake_attempt_s3, monkeypatch):
+    notification.notify_result(_text_result([1]), [])
+    restore = _fail_loading(monkeypatch, fake_attempt_s3, "20261230T0000.json")
+    notification.notify_result(_image_result(None), [])
+    restore()
+
+    assert sns.published == []
+    pending = pending_results.load_pending_result(TEXT_KEY)
+    assert pending["response"]["body"] == [{"id": 1}]
+
+
+def test_result_saved_while_last_stage_is_sending_is_not_deleted(
+    sns, fake_attempt_s3, monkeypatch
+):
+    """마지막 단계가 읽은 뒤에 보관된 결과를 지우면 어느 메일에도 담기지 않음"""
+    stage = {"success_count": 1, "failed_count": 0, "response": RESPONSE, "log_files": []}
+    publish = sns.publish
+
+    def publish_after_text_saved(**kwargs):
+        pending_results.save_pending_result(TEXT_KEY, stage)
+        publish(**kwargs)
+
+    monkeypatch.setattr(sns, "publish", publish_after_text_saved)
+    notification.notify_result(_image_result([2]), [])
+    assert pending_results.load_pending_result(TEXT_KEY) == stage
+
+
+def test_merges_response_without_body(sns):
+    text, image = _text_result([1]), _image_result([2])
+    del text["backend_response"]["body"]
+    notification.notify_result(text, [])
+    notification.notify_result(image, [])
+
+    (call,) = sns.published
+    message = _message_json(call["Message"])
+    assert message["body"] == [{"id": 2}] and message["success_count"] == 2
 
 
 # ---------- 저장된 로그 위치 ----------
