@@ -159,7 +159,8 @@ async def process_image_batch_results(
     반환값: total(이미지 요청 페이지 수), sent(전송 건수), rejected(백엔드가 거부한 건수),
         failed(처리하지 못한 페이지 수), failures(그 페이지들의 주소와 사유), backend_error,
         backend_response(백엔드 응답 status_code·body, 전송하지 않았으면 None),
-        base64_retry_requests(base64로 재시도한 페이지 수), base64_batch_id, context_s3_key
+        base64_retry_requests(base64로 재시도한 페이지 수), base64_batch_id,
+        base64_context_s3_key, text_context_key(짝이 되는 텍스트 배치 컨텍스트 키), context_s3_key
     """
     batch_doc = await asyncio.to_thread(load_batch_context, context_s3_key)
     if batch_doc.get("processed_at"):
@@ -178,6 +179,7 @@ async def process_image_batch_results(
     failed: dict[str, str] = {}
     competitions = merge_image_batch_results(merge_contexts, merge_outputs, failed)
 
+    batch_doc["failed"] = failed
     sent = await post_once(context_s3_key, batch_doc, competitions)
     if competitions and sent:
         logger.info(
@@ -187,7 +189,6 @@ async def process_image_batch_results(
         )
     elif not competitions:
         logger.info("이미지 단계에서 전송할 공모전이 없음 (페이지 %d건)", len(page_contexts))
-    batch_doc["failed"] = failed
     await mark_processed(context_s3_key, batch_doc)
     report_failures("이미지", context_s3_key, failed)
     log_batch_usage(
@@ -204,5 +205,7 @@ async def process_image_batch_results(
         "backend_response": batch_doc.get("backend_response"),
         "base64_retry_requests": len(retry_ids),
         "base64_batch_id": batch_doc.get("base64_batch_id"),
+        "base64_context_s3_key": batch_doc.get("base64_context_s3_key"),
+        "text_context_key": batch_doc.get("text_context_key"),
         "context_s3_key": context_s3_key,
     }

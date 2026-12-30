@@ -13,6 +13,7 @@ from config.settings import settings
 from llm.openai_client import client
 from services.batch.jobs import resubmit_batch
 from services.batch.output import iter_output_lines, log_batch_usage
+from services.pipeline.finalize import annotate_exception
 from services.pipeline.image_stage import process_image_batch_results
 from services.pipeline.text_stage import process_text_batch_results
 from storage.batch_context import load_batch_context, save_batch_context
@@ -88,6 +89,10 @@ async def process_completed_batch(
         )
     try:
         return await _process_batch(batch, request_type, context_s3_key)
+    except Exception as exc:
+        # 최종 실패 시 어느 단계의 실패인지 알림에서 알 수 있도록 표시 (services.notification)
+        annotate_exception(exc, context_s3_key=context_s3_key)
+        raise
     finally:
         try:
             await asyncio.to_thread(release_processing_lock, context_s3_key)
