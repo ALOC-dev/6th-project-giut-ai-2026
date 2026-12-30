@@ -1,8 +1,10 @@
 import asyncio
 from datetime import date, datetime
+import io
 import json
 from types import SimpleNamespace
 
+from botocore.exceptions import ClientError
 import pytest
 import requests
 
@@ -10,6 +12,7 @@ from common.types import ActivityKind, Category, TargetParticipants
 from config.settings import settings
 from llm import batch_webhooks
 from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
+from services import notification
 from services.batch import jobs as batch_jobs
 from services.batch import output as batch_output
 from services.pipeline import (
@@ -21,6 +24,7 @@ from services.pipeline import (
     text_stage,
 )
 from sources.base import Source
+from storage import batch_context, pending_results
 from storage.batch_context import _json_default
 
 TEXT_KEY = "batch_contexts/20261129T1200.json"
@@ -509,7 +513,6 @@ def test_process_text_batch_results_submits_image_batch_and_posts(env):
     result = asyncio.run(text_stage.process_text_batch_results(output, TEXT_KEY))
 
     assert result["sent"] == 1 and result["image_requests"] == 1
-    assert result["image_context_s3_key"] == IMAGE_KEY
     assert result["image_context_s3_key"] == IMAGE_KEY
     assert [[c["title"] for c in batch] for batch in env.posted] == [["바로전송"]]
     assert env.state_saves == [env.store[TEXT_KEY]["source_states"]]
@@ -1232,6 +1235,128 @@ def test_base64_retry_not_resubmitted_on_reprocess(env, base64_images):
     assert len(env.created_batches) == batches_before + 1  # 다시 제출하지 않음
     assert result["base64_retry_requests"] == 1
     assert [c["title"] for c in env.posted[-1]] == ["이미지로채움"]
+
+
+# ---------- 실제 단계 처리 결과를 메일 한 통으로 알림 ----------
+
+
+@pytest.fixture
+def mails(env, monkeypatch):
+    """발행된 메일 (주제 ARN, 내용). 보관한 결과는 컨텍스트 문서와 같은 env.store에 저장"""
+
+    class FakeS3:
+        def get_object(self, Bucket, Key):
+            if Key not in env.store:
+                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            return {"Body": io.BytesIO(json.dumps(env.store[Key]).encode())}
+
+        def put_object(self, Bucket, Key, Body, **kwargs):
+            env.store[Key] = json.loads(Body)
+
+        def delete_object(self, Bucket, Key):
+            env.store.pop(Key, None)
+
+    published = []
+
+    def publish(TopicArn, Subject, Message):
+        published.append((TopicArn, json.loads(Message)))
+
+    monkeypatch.setattr(batch_context, "_s3", FakeS3())
+    monkeypatch.setattr(pending_results, "_s3", FakeS3())
+    monkeypatch.setattr(notification, "_sns_client", SimpleNamespace(publish=publish))
+    monkeypatch.setattr(settings, "SNS_ON_SUCCESS_ARN", "success")
+    monkeypatch.setattr(settings, "SNS_ON_FAILURE_ARN", "failure")
+    return published
+
+
+def _run_stage(process, output: str, context_key: str) -> dict:
+    result = asyncio.run(process(output, context_key))
+    notification.notify_result(result, [f"s3://logs/{context_key}"])
+    return result
+
+
+def _run_text_stage(env) -> dict:
+    """본문만으로 전송되는 게시물 1건 + 이미지 단계로 넘어가는 게시물 2건"""
+    env.store[TEXT_KEY] = _text_batch_doc(
+        {
+            "uos-0": uos_context("본문만"),
+            "uos-1": uos_context("이미지로채움", ["b.png"]),
+            "uos-2": uos_context("이미지실패", ["c.png"]),
+        }
+    )
+    output = jsonl(
+        [
+            ok_line("uos-0", FULL),
+            ok_line("uos-1", empty(UOS_KEYS, summary="요약1")),
+            ok_line("uos-2", empty(UOS_KEYS, summary="요약2")),
+        ]
+    )
+    return _run_stage(text_stage.process_text_batch_results, output, TEXT_KEY)
+
+
+def _image_lines(env, *custom_ids: str) -> list[dict]:
+    contexts = env.store[IMAGE_KEY]["contexts"]
+    return [
+        ok_line(cid, empty(contexts[cid]["keys"], application_end_at="2099-03-01"))
+        for cid in custom_ids
+    ]
+
+
+def _pending_keys(env) -> list[str]:
+    return [key for key in env.store if "/pending_results/" in key]
+
+
+def test_text_and_image_stages_send_one_mail(env, mails):
+    text = _run_text_stage(env)
+    assert text["sent"] == 1 and len(env.posted) == 1
+    assert mails == [] and len(_pending_keys(env)) == 1
+
+    output = jsonl(_image_lines(env, "uos-1", "uos-2"))
+    image = _run_stage(image_stage.process_image_batch_results, output, IMAGE_KEY)
+
+    assert image["sent"] == 2 and len(env.posted) == 2
+    ((topic, message),) = mails
+    assert topic == "success"
+    assert message == {
+        "success_count": 3,
+        "failed_count": 0,
+        "status_code": 201,
+        "body": [{"message": "등록됨"}, {"message": "등록됨"}],
+        "log_files": [f"s3://logs/{TEXT_KEY}", f"s3://logs/{IMAGE_KEY}"],
+    }
+    assert _pending_keys(env) == []
+
+
+def test_mail_waits_for_base64_retry_stage(env, mails, base64_images):
+    _run_text_stage(env)
+    output = jsonl([*_image_lines(env, "uos-1"), fetch_error_line("uos-2")])
+    _run_stage(image_stage.process_image_batch_results, output, IMAGE_KEY)
+    assert mails == [] and len(env.posted) == 2
+
+    output = jsonl([fetch_error_line("uos-2")])
+    _run_stage(image_stage.process_image_batch_results, output, B64_KEY)
+
+    ((topic, message),) = [mail for mail in mails if mail[0] == "success"]
+    assert message["success_count"] == 3 and len(message["body"]) == 3
+    assert message["log_files"] == [
+        f"s3://logs/{key}" for key in (TEXT_KEY, IMAGE_KEY, B64_KEY)
+    ]
+    assert _pending_keys(env) == []
+
+
+def test_image_stage_retry_still_merges_text_result(env, mails):
+    """이미지 단계가 백엔드 오류로 재시도돼도 보관한 텍스트 결과를 잃지 않음"""
+    _run_text_stage(env)
+    output = jsonl(_image_lines(env, "uos-1", "uos-2"))
+    env.post_error = RuntimeError("backend down")
+    with pytest.raises(RuntimeError):
+        _run_stage(image_stage.process_image_batch_results, output, IMAGE_KEY)
+    assert mails == [] and len(_pending_keys(env)) == 1
+
+    env.post_error = None
+    _run_stage(image_stage.process_image_batch_results, output, IMAGE_KEY)
+    ((topic, message),) = mails
+    assert topic == "success" and message["success_count"] == 3
 
 
 # ---------- 배치 사용량 기록 ----------
