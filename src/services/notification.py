@@ -347,27 +347,46 @@ def _notify_failed_stage(exc: Exception, log_uris: list[str]) -> None:
     batch_doc = load_batch_context_if_exists(context_key) or {}
     if batch_doc.get("processed_at"):
         return
-    failed_count = getattr(exc, "failed_count", None)
-    if failed_count is None:
-        # 백엔드 전송 전에 실패: 다음 단계로 넘긴 페이지를 뺀 전체
-        failed_count = len(batch_doc.get("contexts", {})) - len(
-            batch_doc.get("base64_custom_ids", [])
-        )
     _finish_stage(
-        {
-            "status_code": (
-                exc.response.status_code
-                if isinstance(exc, BackendResponseError)
-                else f"실패 ({type(exc).__name__})"
-            ),
-            "success_count": 0,
-            "failed_count": failed_count,
-            "log_files": log_uris,
-        },
+        {**_failed_stage_result(exc, batch_doc), "log_files": log_uris},
         context_key,
         batch_doc.get("text_context_key"),
         batch_doc.get("image_context_s3_key") or batch_doc.get("base64_context_s3_key"),
     )
+
+
+def _failed_stage_result(exc: Exception, batch_doc: dict) -> dict:
+    """예외로 끝난 단계의 상태 코드와 성공/실패 건수"""
+    failed_count = getattr(exc, "failed_count", None)
+    response = batch_doc.get("backend_response")
+    sent = bool(batch_doc.get("backend_sent_at"))
+    if failed_count is None and (sent or response):
+        # 백엔드 전송은 끝났고 그 뒤(수집 상태 저장 등)에 실패: 실제 전송 결과를 알림
+        unsent = [] if sent else batch_doc.get("unsent_competitions", [])
+        stage = {
+            "status_code": response["status_code"] if response else NOT_SENT,
+            "success_count": batch_doc.get("sent_count", 0) if sent else 0,
+            "failed_count": len(batch_doc.get("failed", {})) + len(unsent),
+        }
+        if _is_accepted(stage):
+            stage["body"] = response.get("body")
+        return stage
+    if failed_count is None:
+        # 백엔드 전송 전에 실패: 이 단계의 페이지 전체 (다음 단계로 넘긴 페이지는 그 단계에서 셈)
+        handed_over = {
+            *batch_doc.get("image_custom_ids", []),
+            *batch_doc.get("base64_custom_ids", []),
+        }
+        failed_count = len(batch_doc.get("contexts", {}).keys() - handed_over)
+    return {
+        "status_code": (
+            exc.response.status_code
+            if isinstance(exc, BackendResponseError)
+            else f"실패 ({type(exc).__name__})"
+        ),
+        "success_count": 0,
+        "failed_count": failed_count,
+    }
 
 
 def _notify_failed_pages(result: dict, log_uris: list[str]) -> None:

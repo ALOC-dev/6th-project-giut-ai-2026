@@ -70,7 +70,8 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
             (has_text_request가 False면 배치 결과 없이 이미지 추출 단계로 넘겨야 함)
             reference_date: 연도 없는 날짜를 해석하는 기준일(게시일, 없으면 수집일 YYYY-MM-DD)
             Enum은 value, 날짜는 ISO 문자열로 저장됨
-        결과 처리 단계에서 추가: backend_sent_at, failed(custom_id별 실패 사유), processed_at,
+        결과 처리 단계에서 추가: backend_sent_at, sent_count(전송 건수), image_batch_id,
+            image_context_s3_key, image_custom_ids(이미지 단계로 넘긴 페이지), failed(custom_id별 실패 사유), processed_at,
             resubmit_count, previous_batches(재제출 전 배치), abandoned_at(재제출 후에도 실패),
             pending_resubmit_of(재제출 배치 생성 중 표시, 완료되면 삭제), backend_error,
             backend_response(백엔드 응답 status_code·body), unsent_competitions(백엔드가 거부해 수동 재전송이 필요한 목록)

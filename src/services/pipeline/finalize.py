@@ -156,6 +156,15 @@ def summarize_response(response: requests.Response) -> dict:
     return {"status_code": response.status_code, "body": body}
 
 
+def annotate_exception(exc: Exception, **info) -> None:
+    """실패 알림에 쓸 정보를 예외에 표시 (속성을 붙일 수 없는 예외면 생략해 원래 예외를 가리지 않음)"""
+    try:
+        for name, value in info.items():
+            setattr(exc, name, value)
+    except Exception:
+        logger.warning("예외에 알림 정보를 표시하지 못함: %s", type(exc).__name__)
+
+
 async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dict]) -> bool:
     """백엔드 전송 후 문서에 backend_sent_at 기록 (이후 단계 실패로 재처리될 때 중복 전송 방지)
 
@@ -178,7 +187,10 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
         except Exception as exc:
             if not isinstance(exc, requests.HTTPError) or not is_permanent_error(exc):
                 # 최종 실패 시 알림에 담을 건수 (전송하지 못한 공모전 + 추출에 실패한 페이지)
-                exc.failed_count = len(competitions) + len(batch_doc.get("failed", {}))
+                annotate_exception(
+                    exc,
+                    failed_count=len(competitions) + len(batch_doc.get("failed", {})),
+                )
                 raise
             logger.error(
                 "백엔드가 요청을 거부함 (%s), 재시도 중단하고 컨텍스트에 기록: %s",
@@ -195,6 +207,7 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
             await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
             return False
     batch_doc["backend_sent_at"] = datetime.now(settings.TIMEZONE)
+    batch_doc["sent_count"] = len(competitions)
     await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
     return True
 

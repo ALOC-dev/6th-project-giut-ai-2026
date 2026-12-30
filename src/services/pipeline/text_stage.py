@@ -140,6 +140,7 @@ async def process_text_batch_results(
         # 이후 단계 실패로 재처리될 때 이미지 배치를 다시 제출하지 않도록 기록
         batch_doc["image_batch_id"] = image_batch_id
         batch_doc["image_context_s3_key"] = image_context_s3_key
+        batch_doc["image_custom_ids"] = list(image_contexts)
         await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
 
     batch_doc["failed"] = failed
