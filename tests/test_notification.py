@@ -240,7 +240,7 @@ def test_raised_backend_error_includes_response(sns, s3, monkeypatch, status_cod
     """재시도 대상인 백엔드 오류는 예외를 전파하면서 응답 본문을 알림에 포함"""
     _backend_reply(monkeypatch, status_code, '{"message": "오류"}'.encode())
     with pytest.raises(requests.HTTPError) as raised:
-        backend_client.post_competitions([], "key", max_attempts=1)
+        backend_client.post_competitions([], "key", "https://backend.test", max_attempts=1)
     _process_returning(monkeypatch, raised.value)
 
     with pytest.raises(notification.NotifiedError, match="BackendResponseError"):
@@ -254,6 +254,30 @@ def test_raised_backend_error_includes_response(sns, s3, monkeypatch, status_cod
         "body": {"message": "오류"},
         "log_files": [f"s3://log-bucket/{key}" for key in s3.keys],
     }
+
+
+@pytest.mark.parametrize(
+    "make_error, outcome",
+    [
+        (lambda: _backend_error(503), 503),
+        # 응답이 없는 실패
+        (lambda: requests.ConnectionError("down"), "실패 (ConnectionError)"),
+    ],
+)
+def test_raised_backend_error_includes_result_of_each_server(
+    sns, s3, monkeypatch, make_error, outcome
+):
+    """여러 백엔드 중 어느 곳이 실패했는지 알림에서 확인할 수 있어야 함"""
+    servers = {"https://a.test": 201, "https://b.test": outcome}
+    error = make_error()
+    error.backend_servers = servers
+    _process_returning(monkeypatch, error)
+
+    with pytest.raises(notification.NotifiedError):
+        main.lambda_handler(EVENT, CONTEXT)
+
+    (call,) = sns.published
+    assert _message_json(call["Message"])["servers"] == servers
 
 
 def test_other_error_is_notified_without_response(sns, s3, monkeypatch):
@@ -490,7 +514,7 @@ def test_backend_error_is_notified_only_on_last_attempt(
     """백엔드 5xx도 재시도로 해결될 수 있으므로 마지막 시도의 응답만 알림"""
     _backend_reply(monkeypatch, 503, '{"message": "점검 중"}'.encode())
     with pytest.raises(requests.HTTPError) as error:
-        backend_client.post_competitions([], "key", max_attempts=1)
+        backend_client.post_competitions([], "key", "https://backend.test", max_attempts=1)
     _process_returning(monkeypatch, error.value)
 
     for _ in range(2):

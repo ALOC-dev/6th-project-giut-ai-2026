@@ -74,7 +74,9 @@ async def run_scheduled_collection(run_at: datetime) -> dict:
             image_context_s3_key, image_custom_ids(이미지 단계로 넘긴 페이지), failed(custom_id별 실패 사유), processed_at,
             resubmit_count, previous_batches(재제출 전 배치), abandoned_at(재제출 후에도 실패),
             pending_resubmit_of(재제출 배치 생성 중 표시, 완료되면 삭제), backend_error,
-            backend_response(백엔드 응답 status_code·body), unsent_competitions(백엔드가 거부해 수동 재전송이 필요한 목록)
+            backend_response(백엔드 응답 status_code·body, 거부된 경우 주소별 결과 servers),
+            backend_accepted(전송을 받은 백엔드 주소별 응답), unsent_competitions(백엔드가 거부해 수동 재전송이 필요한 목록),
+            unsent_servers(그 목록을 받지 않아 재전송할 백엔드 주소)
 
     반환값: batch_id, input_file_id, context_s3_key, source_states,
         collected(수집한 페이지 수), collect_failures(사이트·게시물별 수집 실패 내용),

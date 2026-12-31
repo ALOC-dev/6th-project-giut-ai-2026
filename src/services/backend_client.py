@@ -10,7 +10,6 @@ from api.dto import CompetitionBatchRequest
 from config.settings import settings
 from storage.log_store import write_backend_request_log
 
-COMPETITIONS_API_URL = settings.COMPETITIONS_API_URL
 logger = logging.getLogger(__name__)
 
 _competition_list_adapter = TypeAdapter(list[CompetitionBatchRequest])
@@ -44,14 +43,32 @@ def is_permanent_error(exc: requests.HTTPError) -> bool:
     )
 
 
+# 백엔드 응답이 SNS 알림(메시지 256KB 제한)으로 전달되므로 응답 본문 크기를 제한
+MAX_RESPONSE_BODY_BYTES = 100_000
+TRUNCATED_BODY_CHARS = 20_000
+
+
+def summarize_response(response: requests.Response) -> dict:
+    """성공 알림에 담을 백엔드 응답 (JSON이면 파싱한 값, 아니거나 너무 크면 문자열)"""
+    if len(response.content) > MAX_RESPONSE_BODY_BYTES:
+        body = response.text[:TRUNCATED_BODY_CHARS] + "...(생략)"
+    else:
+        try:
+            body = response.json()
+        except ValueError:
+            body = response.text
+    return {"status_code": response.status_code, "body": body}
+
+
 def post_competitions(
     competitions: list[Mapping[str, Any]],
     x_ai_api_key: str,
+    url: str,
     *,
     timeout: float = REQUEST_TIMEOUT_SECONDS,
     max_attempts: int = MAX_ATTEMPTS,
 ) -> requests.Response:
-    """추출된 필드를 list[CompetitionBatchRequest] 형식으로 검증 후 전송
+    """추출된 필드를 list[CompetitionBatchRequest] 형식으로 검증 후 백엔드 한 곳(url)에 전송
 
     - 연결 오류·타임아웃, 429, 5xx는 재시도 (시도마다 요청 로그 기록)
     - 그 외 4xx는 재시도 없이 실패
@@ -64,19 +81,24 @@ def post_competitions(
 
     for attempt in range(1, max_attempts + 1):
         try:
-            response = _send(payload, x_ai_api_key.strip(), timeout)
+            response = _send(url, payload, x_ai_api_key.strip(), timeout)
         except requests.RequestException as exc:
             if attempt == max_attempts:
                 raise
             logger.warning(
-                "백엔드 전송 오류, 재시도 (%d/%d): %r", attempt, max_attempts, exc
+                "백엔드 전송 오류, 재시도 (%d/%d): %s %r",
+                attempt,
+                max_attempts,
+                url,
+                exc,
             )
         else:
             if response.ok:
                 return response
             logger.error(
-                "백엔드 전송 실패 (%s): %s",
+                "백엔드 전송 실패 (%s): %s %s",
                 response.status_code,
+                url,
                 response.text[:2000],
             )
             if (
@@ -84,23 +106,25 @@ def post_competitions(
                 or attempt == max_attempts
             ):
                 raise BackendResponseError(
-                    f"백엔드 오류 응답 {response.status_code}: {COMPETITIONS_API_URL}",
+                    f"백엔드 오류 응답 {response.status_code}: {url}",
                     response=response,
                 )
-            logger.warning("백엔드 전송 재시도 (%d/%d)", attempt, max_attempts)
+            logger.warning("백엔드 전송 재시도 (%d/%d): %s", attempt, max_attempts, url)
         time.sleep(RETRY_BACKOFF_SECONDS * attempt)
 
     raise AssertionError("unreachable")
 
 
-def _send(payload: list[dict], x_ai_api_key: str, timeout: float) -> requests.Response:
+def _send(
+    url: str, payload: list[dict], x_ai_api_key: str, timeout: float
+) -> requests.Response:
     """요청 1회 전송 및 요청 로그 기록"""
     sent_at = datetime.now(settings.TIMEZONE)
     response = None
     error = None
     try:
         response = requests.post(
-            COMPETITIONS_API_URL,
+            url,
             json=payload,
             headers={"X-AI-API-Key": x_ai_api_key},
             timeout=timeout,
@@ -112,7 +136,7 @@ def _send(payload: list[dict], x_ai_api_key: str, timeout: float) -> requests.Re
     finally:
         write_backend_request_log(
             payload,
-            url=COMPETITIONS_API_URL,
+            url=url,
             sent_at=sent_at,
             response=response,
             error=error,

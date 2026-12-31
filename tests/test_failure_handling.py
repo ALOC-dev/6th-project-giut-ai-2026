@@ -72,6 +72,8 @@ def test_collector_state_errors_propagate(monkeypatch, s3):
 
 # ---------- 백엔드 전송 재시도 ----------
 
+URL = "https://backend.test/batch"
+
 
 def _response(status_code: int) -> requests.Response:
     response = requests.Response()
@@ -86,6 +88,7 @@ def backend(monkeypatch):
     outcomes = []
 
     def fake_post(url, json, headers, timeout):
+        assert url == URL
         calls.append(json)
         outcome = outcomes.pop(0)
         if isinstance(outcome, Exception):
@@ -111,7 +114,7 @@ def backend(monkeypatch):
 )
 def test_backend_retries_transient_errors(backend, first):
     backend.outcomes.extend([first, 201])
-    response = backend_client.post_competitions([{"title": "a"}], "key")
+    response = backend_client.post_competitions([{"title": "a"}], "key", URL)
     assert response.status_code == 201
     assert len(backend.calls) == 2
 
@@ -122,20 +125,20 @@ def test_backend_does_not_retry_client_errors(backend, status_code):
     # (401/403/408은 is_permanent_error가 False라 Lambda 재시도로 넘어감)
     backend.outcomes.extend([status_code, 201])
     with pytest.raises(requests.HTTPError):
-        backend_client.post_competitions([{"title": "a"}], "key")
+        backend_client.post_competitions([{"title": "a"}], "key", URL)
     assert len(backend.calls) == 1
 
 
 def test_backend_requires_x_ai_api_key(backend):
     with pytest.raises(ValueError):
-        backend_client.post_competitions([{"title": "a"}], "  ")
+        backend_client.post_competitions([{"title": "a"}], "  ", URL)
     assert backend.calls == []
 
 
 def test_backend_gives_up_after_max_attempts(backend):
     backend.outcomes.extend([502] * backend_client.MAX_ATTEMPTS + [201])
     with pytest.raises(requests.HTTPError):
-        backend_client.post_competitions([{"title": "a"}], "key")
+        backend_client.post_competitions([{"title": "a"}], "key", URL)
     assert len(backend.calls) == backend_client.MAX_ATTEMPTS
 
 

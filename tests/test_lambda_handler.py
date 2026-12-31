@@ -317,7 +317,7 @@ def test_batch_task_errors_propagate_for_lambda_retry(monkeypatch):
 # ---------- 필수 환경변수 누락 ----------
 
 
-@pytest.mark.parametrize("value", [None, "", "   "])
+@pytest.mark.parametrize("value", [None, "", "   ", ",", " , "])
 def test_settings_require_lists_all_missing_names(monkeypatch, value):
     monkeypatch.setattr(settings, "COMPETITIONS_API_URL", value)
     monkeypatch.setattr(settings, "X_AI_API_KEY", None)
@@ -328,7 +328,34 @@ def test_settings_require_lists_all_missing_names(monkeypatch, value):
         settings.require(*PIPELINE_REQUIRED_SETTINGS)
 
 
-def test_schedule_event_fails_before_collecting_without_settings(monkeypatch):
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("https://a.test", ["https://a.test"]),
+        ("https://a.test,https://b.test", ["https://a.test", "https://b.test"]),
+        # 공백, 빈 항목, 중복 주소는 제거
+        (" https://a.test , ,https://b.test,https://a.test,", ["https://a.test", "https://b.test"]),
+    ],
+)
+def test_competitions_api_urls_are_split_by_comma(monkeypatch, value, expected):
+    monkeypatch.setattr(settings, "COMPETITIONS_API_URL", value)
+    assert settings.competitions_api_urls == expected
+
+
+@pytest.mark.parametrize("value", [None, "", " , "])
+def test_competitions_api_urls_requires_an_address(monkeypatch, value):
+    """주소 없이 전송한 것으로 처리되지 않도록 예외 발생"""
+    monkeypatch.setattr(settings, "COMPETITIONS_API_URL", value)
+    with pytest.raises(MissingSettingsError, match="COMPETITIONS_API_URL"):
+        settings.competitions_api_urls
+
+
+@pytest.mark.parametrize(
+    "name, value", [("BATCH_CONTEXT_S3_BUCKET", None), ("COMPETITIONS_API_URL", " , ")]
+)
+def test_schedule_event_fails_before_collecting_without_settings(
+    monkeypatch, name, value
+):
     """배치를 제출한 뒤 결과 처리에서 실패하지 않도록 수집 전에 중단"""
     runs = []
 
@@ -337,9 +364,9 @@ def test_schedule_event_fails_before_collecting_without_settings(monkeypatch):
 
     monkeypatch.setattr(main, "run_scheduled_collection", fake_submit)
     monkeypatch.setattr(main, "flush_logs", lambda: None)
-    monkeypatch.setattr(settings, "BATCH_CONTEXT_S3_BUCKET", None)
+    monkeypatch.setattr(settings, name, value)
 
-    with pytest.raises(MissingSettingsError, match="BATCH_CONTEXT_S3_BUCKET"):
+    with pytest.raises(MissingSettingsError, match=name):
         main.lambda_handler({"scheduled_time": "2026-11-30T03:00:00Z"}, CONTEXT)
     assert runs == []
 

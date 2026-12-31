@@ -21,8 +21,7 @@ import boto3
 from botocore.config import Config
 
 from config.settings import settings
-from services.backend_client import BackendResponseError
-from services.pipeline.finalize import summarize_response
+from services.backend_client import BackendResponseError, summarize_response
 from storage.batch_context import (
     image_batch_context_key,
     load_batch_context_if_exists,
@@ -116,6 +115,10 @@ def format_error(
         },
         "log_files": log_uris,
     }
+    servers = getattr(exc, "backend_servers", None)
+    if servers:
+        # 연결 오류처럼 응답이 없는 백엔드 전송 실패도 어느 주소에서 났는지 확인할 수 있도록 함
+        record["servers"] = servers
     return _to_json(record)
 
 
@@ -465,7 +468,11 @@ def notify_error(
             # 실패 알림은 그대로 보냄
             logger.exception("실패한 단계를 합친 알림에 반영하지 못함")
         if isinstance(exc, BackendResponseError):
-            return _publish_error_response(summarize_response(exc.response), log_uris)
+            response = summarize_response(exc.response)
+            servers = getattr(exc, "backend_servers", None)
+            if servers:
+                response["servers"] = servers
+            return _publish_error_response(response, log_uris)
         return _publish(
             "SNS_ON_FAILURE_ARN",
             f"[giut-ai] Failure: {type(exc).__name__}"[:MAX_SUBJECT_CHARS],
