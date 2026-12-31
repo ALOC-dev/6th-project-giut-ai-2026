@@ -256,10 +256,20 @@ def test_raised_backend_error_includes_response(sns, s3, monkeypatch, status_cod
     }
 
 
-def test_raised_backend_error_includes_result_of_each_server(sns, s3, monkeypatch):
+@pytest.mark.parametrize(
+    "make_error, outcome",
+    [
+        (lambda: _backend_error(503), 503),
+        # 응답이 없는 실패
+        (lambda: requests.ConnectionError("down"), "실패 (ConnectionError)"),
+    ],
+)
+def test_raised_backend_error_includes_result_of_each_server(
+    sns, s3, monkeypatch, make_error, outcome
+):
     """여러 백엔드 중 어느 곳이 실패했는지 알림에서 확인할 수 있어야 함"""
-    servers = {"https://a.test": 201, "https://b.test": 503}
-    error = _backend_error(503)
+    servers = {"https://a.test": 201, "https://b.test": outcome}
+    error = make_error()
     error.backend_servers = servers
     _process_returning(monkeypatch, error)
 

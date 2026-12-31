@@ -317,7 +317,7 @@ def test_batch_task_errors_propagate_for_lambda_retry(monkeypatch):
 # ---------- 필수 환경변수 누락 ----------
 
 
-@pytest.mark.parametrize("value", [None, "", "   "])
+@pytest.mark.parametrize("value", [None, "", "   ", ",", " , "])
 def test_settings_require_lists_all_missing_names(monkeypatch, value):
     monkeypatch.setattr(settings, "COMPETITIONS_API_URL", value)
     monkeypatch.setattr(settings, "X_AI_API_KEY", None)
@@ -350,7 +350,12 @@ def test_competitions_api_urls_requires_an_address(monkeypatch, value):
         settings.competitions_api_urls
 
 
-def test_schedule_event_fails_before_collecting_without_settings(monkeypatch):
+@pytest.mark.parametrize(
+    "name, value", [("BATCH_CONTEXT_S3_BUCKET", None), ("COMPETITIONS_API_URL", " , ")]
+)
+def test_schedule_event_fails_before_collecting_without_settings(
+    monkeypatch, name, value
+):
     """배치를 제출한 뒤 결과 처리에서 실패하지 않도록 수집 전에 중단"""
     runs = []
 
@@ -359,9 +364,9 @@ def test_schedule_event_fails_before_collecting_without_settings(monkeypatch):
 
     monkeypatch.setattr(main, "run_scheduled_collection", fake_submit)
     monkeypatch.setattr(main, "flush_logs", lambda: None)
-    monkeypatch.setattr(settings, "BATCH_CONTEXT_S3_BUCKET", None)
+    monkeypatch.setattr(settings, name, value)
 
-    with pytest.raises(MissingSettingsError, match="BATCH_CONTEXT_S3_BUCKET"):
+    with pytest.raises(MissingSettingsError, match=name):
         main.lambda_handler({"scheduled_time": "2026-11-30T03:00:00Z"}, CONTEXT)
     assert runs == []
 

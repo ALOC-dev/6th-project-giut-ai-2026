@@ -115,6 +115,10 @@ def format_error(
         },
         "log_files": log_uris,
     }
+    servers = getattr(exc, "backend_servers", None)
+    if servers:
+        # 연결 오류처럼 응답이 없는 백엔드 전송 실패도 어느 주소에서 났는지 확인할 수 있도록 함
+        record["servers"] = servers
     return _to_json(record)
 
 

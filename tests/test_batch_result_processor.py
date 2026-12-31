@@ -1133,18 +1133,49 @@ def test_one_backend_rejection_is_reported_with_all_results(two_backends):
     batch_doc = env.store[TEXT_KEY]
     assert batch_doc["backend_error"]["servers"] == {URL_A: 201, URL_B: 422}
     assert len(batch_doc["unsent_competitions"]) == 1
+    assert batch_doc["unsent_servers"] == [URL_B]  # 이미 받은 곳은 재전송 대상이 아님
     assert batch_doc["processed_at"]
 
 
-def test_retryable_failure_takes_priority_over_rejection(two_backends):
-    """한 곳은 거부, 한 곳은 일시적 오류면 재시도로 해결될 수 있으므로 예외 전파"""
+def test_rejection_on_retry_excludes_previously_accepted_backend(two_backends):
+    """앞선 시도에서 한 곳이 받은 문서를 재시도하다 나머지가 거부해도 받은 곳은 재전송 대상에서 제외"""
     env = two_backends
-    env.url_errors.update({URL_A: _http_error(422), URL_B: _http_error(503)})
-    with pytest.raises(requests.HTTPError) as raised:
+    env.url_errors[URL_B] = _http_error(503)
+    with pytest.raises(requests.HTTPError):
         _process_text()
 
-    assert raised.value.response.status_code == 503
-    assert raised.value.backend_servers == {URL_A: 422, URL_B: 503}
+    env.posted_urls.clear()
+    env.url_errors[URL_B] = _http_error(422)
+    result = _process_text()
+
+    assert env.posted_urls == [URL_B]
+    assert result["rejected"] == 1
+    assert result["backend_response"]["servers"] == {URL_A: 201, URL_B: 422}
+    batch_doc = env.store[TEXT_KEY]
+    assert batch_doc["unsent_servers"] == [URL_B]
+    assert batch_doc["processed_at"]
+
+
+@pytest.mark.parametrize("rejecting, failing", [(URL_A, URL_B), (URL_B, URL_A)])
+@pytest.mark.parametrize(
+    "make_error, outcome",
+    [
+        (lambda: _http_error(503), 503),
+        (lambda: requests.ConnectionError("down"), "실패 (ConnectionError)"),
+    ],
+)
+def test_retryable_failure_takes_priority_over_rejection(
+    two_backends, rejecting, failing, make_error, outcome
+):
+    """한 곳은 거부, 한 곳은 일시적 오류면 재시도로 해결될 수 있으므로 예외 전파"""
+    env = two_backends
+    error = make_error()
+    env.url_errors.update({rejecting: _http_error(422), failing: error})
+    with pytest.raises(requests.RequestException) as raised:
+        _process_text()
+
+    assert raised.value is error
+    assert error.backend_servers == {rejecting: 422, failing: outcome}
     assert "processed_at" not in env.store[TEXT_KEY]
 
 

@@ -154,6 +154,7 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
     이미 받은 곳은 문서의 backend_accepted(주소별 응답)에 남겨 재처리 때 다시 보내지 않음
     - 요청 내용 문제인 4xx(400, 422 등): 웹훅 재전송으로 반복 실패하지 않도록 예외를 전파하지 않고
       문서에 backend_error와 전송하지 못한 목록(unsent_competitions)을 남겨 수동 재전송
+      (목록은 전체 공모전이므로, 아직 받지 않은 주소인 unsent_servers에만 재전송)
     - 그 외 실패(5xx, 연결 오류, 401/403/408/429)가 한 곳이라도 있으면: 예외 전파 → Lambda 비동기 재시도
     (상태 코드 분류는 backend_client의 재시도 정책, 주소별 전송은 backend_delivery 참고)
     백엔드 응답은 문서의 backend_response에 저장 (재처리돼도 알림에 담을 수 있도록)
@@ -185,6 +186,9 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
                 "servers": result.servers,
             }
             batch_doc["unsent_competitions"] = competitions
+            batch_doc["unsent_servers"] = [
+                url for url in result.servers if url not in accepted
+            ]
             await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
             return False
         if result.error:
