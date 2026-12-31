@@ -54,8 +54,11 @@ async def deliver_competitions(
     for url, outcome in zip(pending, outcomes):
         if isinstance(outcome, requests.Response):
             accepted[url] = summarize_response(outcome)
-        else:
+        elif isinstance(outcome, Exception):
             errors[url] = outcome
+        else:
+            # gather가 함께 모은 CancelledError 등은 전송 실패가 아니므로 그대로 전파
+            raise outcome
 
     servers = {
         url: _describe_error(errors[url]) if url in errors else accepted[url]["status_code"]

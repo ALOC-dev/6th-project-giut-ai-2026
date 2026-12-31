@@ -1179,6 +1179,15 @@ def test_retryable_failure_takes_priority_over_rejection(
     assert "processed_at" not in env.store[TEXT_KEY]
 
 
+def test_cancellation_is_not_treated_as_backend_failure(two_backends):
+    """작업 취소(Exception이 아닌 예외)는 다른 곳의 전송 실패에 가려지지 않고 그대로 전파"""
+    env = two_backends
+    env.url_errors.update({URL_A: _http_error(503), URL_B: asyncio.CancelledError()})
+    with pytest.raises(asyncio.CancelledError):
+        _process_text()
+    assert "processed_at" not in env.store[TEXT_KEY]
+
+
 def test_accepted_record_save_failure_keeps_original_error(two_backends, monkeypatch):
     env = two_backends
     env.url_errors[URL_B] = _http_error(503)
