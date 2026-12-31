@@ -21,8 +21,7 @@ import boto3
 from botocore.config import Config
 
 from config.settings import settings
-from services.backend_client import BackendResponseError
-from services.pipeline.finalize import summarize_response
+from services.backend_client import BackendResponseError, summarize_response
 from storage.batch_context import (
     image_batch_context_key,
     load_batch_context_if_exists,

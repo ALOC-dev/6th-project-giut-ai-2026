@@ -13,7 +13,7 @@ from common.types import ActivityKind, Category, TargetParticipants
 from config.settings import settings
 from llm import batch_webhooks
 from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
-from services import notification
+from services import backend_client, backend_delivery, notification
 from services.backend_client import BackendResponseError
 from services.batch import jobs as batch_jobs
 from services.batch import output as batch_output
@@ -183,7 +183,7 @@ class FakeEnv:
 
         monkeypatch.setattr(dispatcher, "acquire_processing_lock", acquire)
         monkeypatch.setattr(dispatcher, "release_processing_lock", self.locks.discard)
-        monkeypatch.setattr(finalize, "post_competitions", post)
+        monkeypatch.setattr(backend_delivery, "post_competitions", post)
         monkeypatch.setattr(text_stage, "save_collector_state", self.state_saves.append)
         monkeypatch.setattr(batch_jobs, "ensure_batch_webhook", ensure)
         monkeypatch.setattr(
@@ -970,9 +970,9 @@ def _http_error(status_code: int) -> requests.HTTPError:
 
 
 def test_summarize_response_non_json_and_oversized():
-    assert finalize.summarize_response(_response(200, b"ok"))["body"] == "ok"
-    big = _response(200, b'"' + b"a" * finalize.MAX_RESPONSE_BODY_BYTES + b'"')
-    assert len(finalize.summarize_response(big)["body"]) < finalize.MAX_RESPONSE_BODY_BYTES
+    assert backend_client.summarize_response(_response(200, b"ok"))["body"] == "ok"
+    big = _response(200, b'"' + b"a" * backend_client.MAX_RESPONSE_BODY_BYTES + b'"')
+    assert len(backend_client.summarize_response(big)["body"]) < backend_client.MAX_RESPONSE_BODY_BYTES
 
 
 def test_backend_response_kept_when_reprocessed_after_send(env, monkeypatch):
@@ -1097,6 +1097,25 @@ def test_retry_sends_only_to_failed_backend(
 
     assert env.posted_urls == [failing]
     assert result["sent"] == 1
+    assert env.store[TEXT_KEY]["processed_at"]
+
+
+def test_removing_failed_backend_from_settings_unblocks_processing(
+    two_backends, monkeypatch
+):
+    """주소 하나를 설정에서 빼면 진행 중이던 문서도 남은 주소만으로 완료됨"""
+    env = two_backends
+    env.url_errors[URL_A] = requests.ConnectionError("서버 종료")
+    with pytest.raises(requests.ConnectionError):
+        _process_text()
+
+    monkeypatch.setattr(settings, "COMPETITIONS_API_URL", URL_B)
+    env.posted_urls.clear()
+    result = _process_text()
+
+    assert env.posted_urls == []  # 남은 주소는 앞선 시도에서 이미 받음
+    assert result["sent"] == 1
+    assert result["backend_response"]["status_code"] == 201
     assert env.store[TEXT_KEY]["processed_at"]
 
 

@@ -4,14 +4,13 @@ import asyncio
 from datetime import date, datetime
 import logging
 
-import requests
-
 from api.dto import CompetitionBatchRequest
 from common.types import ActivityKind, Category, TargetParticipants
 from config.settings import settings
 from llm.schema import ExtractedFields
 from llm.prompts import FIELDS_DESCRIPTION
-from services.backend_client import is_permanent_error, post_competitions
+from services.backend_client import summarize_response
+from services.backend_delivery import deliver_competitions
 from storage.batch_context import save_batch_context
 
 logger = logging.getLogger(__name__)
@@ -139,23 +138,6 @@ def report_failures(kind: str, context_s3_key: str, failed: dict[str, str]) -> N
         )
 
 
-# 백엔드 응답이 SNS 알림(메시지 256KB 제한)으로 전달되므로 응답 본문 크기를 제한
-MAX_RESPONSE_BODY_BYTES = 100_000
-TRUNCATED_BODY_CHARS = 20_000
-
-
-def summarize_response(response: requests.Response) -> dict:
-    """성공 알림에 담을 백엔드 응답 (JSON이면 파싱한 값, 아니거나 너무 크면 문자열)"""
-    if len(response.content) > MAX_RESPONSE_BODY_BYTES:
-        body = response.text[:TRUNCATED_BODY_CHARS] + "...(생략)"
-    else:
-        try:
-            body = response.json()
-        except ValueError:
-            body = response.text
-    return {"status_code": response.status_code, "body": body}
-
-
 def annotate_exception(exc: Exception, **info) -> None:
     """실패 알림에 쓸 정보를 예외에 표시 (속성을 붙일 수 없는 예외면 생략해 원래 예외를 가리지 않음)"""
     try:
@@ -163,32 +145,6 @@ def annotate_exception(exc: Exception, **info) -> None:
             setattr(exc, name, value)
     except Exception:
         logger.warning("예외에 알림 정보를 표시하지 못함: %s", type(exc).__name__)
-
-
-async def _post_to_all(
-    urls: list[str], competitions: list[dict]
-) -> dict[str, requests.Response | Exception]:
-    """여러 백엔드에 동시에 전송 (한 곳이 실패해도 나머지는 끝까지 전송, 반환값: 주소별 응답 또는 예외)"""
-    outcomes = await asyncio.gather(
-        *(
-            asyncio.to_thread(post_competitions, competitions, settings.X_AI_API_KEY, url)
-            for url in urls
-        ),
-        return_exceptions=True,
-    )
-    return dict(zip(urls, outcomes))
-
-
-def _is_rejection(outcome: object) -> bool:
-    return isinstance(outcome, requests.HTTPError) and is_permanent_error(outcome)
-
-
-def _describe_outcome(outcome: requests.Response | Exception) -> int | str:
-    """실패 알림에 담을 백엔드 한 곳의 결과 (상태 코드, 응답을 받지 못했으면 예외 이름)"""
-    response = getattr(outcome, "response", outcome)
-    if isinstance(response, requests.Response):
-        return response.status_code
-    return f"실패 ({type(outcome).__name__})"
 
 
 async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dict]) -> bool:
@@ -199,7 +155,7 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
     - 요청 내용 문제인 4xx(400, 422 등): 웹훅 재전송으로 반복 실패하지 않도록 예외를 전파하지 않고
       문서에 backend_error와 전송하지 못한 목록(unsent_competitions)을 남겨 수동 재전송
     - 그 외 실패(5xx, 연결 오류, 401/403/408/429)가 한 곳이라도 있으면: 예외 전파 → Lambda 비동기 재시도
-    (상태 코드 분류는 backend_client의 재시도 정책 참고)
+    (상태 코드 분류는 backend_client의 재시도 정책, 주소별 전송은 backend_delivery 참고)
     백엔드 응답은 문서의 backend_response에 저장 (재처리돼도 알림에 담을 수 있도록)
     - 성공: 첫 번째 주소의 응답, 거부: 첫 번째로 거부한 곳의 응답과 주소별 결과(servers)
     반환값: 모든 백엔드에 전송했는지(이미 전송한 경우 포함)
@@ -208,33 +164,38 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
         logger.info("이미 백엔드로 전송된 컨텍스트, 전송 생략: %s", context_s3_key)
         return True
     if competitions:
-        urls = settings.competitions_api_urls
+        # 일부 백엔드만 받고 재시도될 때 받은 곳에 다시 보내지 않도록 문서에 함께 저장됨
         accepted = batch_doc.setdefault("backend_accepted", {})
-        outcomes = await _post_to_all(
-            [url for url in urls if url not in accepted], competitions
-        )
-        for url, outcome in outcomes.items():
-            if isinstance(outcome, requests.Response):
-                accepted[url] = summarize_response(outcome)
-        servers = {
-            url: (
-                accepted[url]["status_code"]
-                if url in accepted
-                else _describe_outcome(outcomes[url])
+        result = await deliver_competitions(competitions, accepted)
+        if result.is_rejected:
+            logger.error(
+                "백엔드가 요청을 거부함, 재시도 중단하고 컨텍스트에 기록: %s (%s)",
+                result.servers,
+                context_s3_key,
             )
-            for url in urls
-        }
-        errors = {url: o for url, o in outcomes.items() if isinstance(o, Exception)}
-        rejected = {url: exc for url, exc in errors.items() if _is_rejection(exc)}
-
-        if len(errors) > len(rejected):
-            logger.error("백엔드 전송 실패, 재시도 필요: %s (%s)", servers, context_s3_key)
-            exc = next(exc for url, exc in errors.items() if url not in rejected)
+            response = result.error.response
+            batch_doc["backend_error"] = {
+                "status_code": response.status_code,
+                "body": response.text[:2000],
+                "servers": result.servers,
+                "at": datetime.now(settings.TIMEZONE),
+            }
+            batch_doc["backend_response"] = {
+                **summarize_response(response),
+                "servers": result.servers,
+            }
+            batch_doc["unsent_competitions"] = competitions
+            await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
+            return False
+        if result.error:
+            logger.error(
+                "백엔드 전송 실패, 재시도 필요: %s (%s)", result.servers, context_s3_key
+            )
             # 최종 실패 시 알림에 담을 정보: 건수(전송하지 못한 공모전 + 추출에 실패한 페이지), 주소별 결과
             annotate_exception(
-                exc,
+                result.error,
                 failed_count=len(competitions) + len(batch_doc.get("failed", {})),
-                backend_servers=servers,
+                backend_servers=result.servers,
             )
             if accepted:
                 try:
@@ -242,29 +203,8 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
                 except Exception:
                     # 원래 예외를 가리지 않도록 로그만 남김 (다시 보내도 백엔드가 중복을 건너뜀)
                     logger.exception("전송된 백엔드 기록 실패: %s", context_s3_key)
-            raise exc
-
-        if rejected:
-            exc = next(iter(rejected.values()))
-            logger.error(
-                "백엔드가 요청을 거부함, 재시도 중단하고 컨텍스트에 기록: %s (%s)",
-                servers,
-                context_s3_key,
-            )
-            batch_doc["backend_error"] = {
-                "status_code": exc.response.status_code,
-                "body": exc.response.text[:2000],
-                "servers": servers,
-                "at": datetime.now(settings.TIMEZONE),
-            }
-            batch_doc["backend_response"] = {
-                **summarize_response(exc.response),
-                "servers": servers,
-            }
-            batch_doc["unsent_competitions"] = competitions
-            await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
-            return False
-        batch_doc["backend_response"] = accepted[urls[0]]
+            raise result.error
+        batch_doc["backend_response"] = result.response
     batch_doc["backend_sent_at"] = datetime.now(settings.TIMEZONE)
     batch_doc["sent_count"] = len(competitions)
     await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)

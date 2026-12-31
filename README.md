@@ -106,7 +106,8 @@ giut-ai/
 │   ├── llm/               # OpenAI 클라이언트, 프롬프트, 응답 스키마, 웹훅 등록
 │   ├── parsers/           # 사이트별 HTML·RSS 파서
 │   ├── services/
-│   │   ├── backend_client.py  # 백엔드 전송 및 재시도 규칙
+│   │   ├── backend_client.py    # 백엔드 전송 및 재시도 규칙
+│   │   ├── backend_delivery.py  # 여러 백엔드 동시 전송 및 결과 병합
 │   │   ├── batch/         # 배치 요청 생성, 제출, 출력 해석
 │   │   └── pipeline/      # 수집 → 텍스트 단계 → 이미지 단계 → 전송
 │   ├── sources/           # 수집 사이트 정의 및 등록

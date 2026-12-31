@@ -43,6 +43,23 @@ def is_permanent_error(exc: requests.HTTPError) -> bool:
     )
 
 
+# 백엔드 응답이 SNS 알림(메시지 256KB 제한)으로 전달되므로 응답 본문 크기를 제한
+MAX_RESPONSE_BODY_BYTES = 100_000
+TRUNCATED_BODY_CHARS = 20_000
+
+
+def summarize_response(response: requests.Response) -> dict:
+    """성공 알림에 담을 백엔드 응답 (JSON이면 파싱한 값, 아니거나 너무 크면 문자열)"""
+    if len(response.content) > MAX_RESPONSE_BODY_BYTES:
+        body = response.text[:TRUNCATED_BODY_CHARS] + "...(생략)"
+    else:
+        try:
+            body = response.json()
+        except ValueError:
+            body = response.text
+    return {"status_code": response.status_code, "body": body}
+
+
 def post_competitions(
     competitions: list[Mapping[str, Any]],
     x_ai_api_key: str,
