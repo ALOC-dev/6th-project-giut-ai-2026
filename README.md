@@ -74,6 +74,8 @@ Lambda 핸들러(`main.lambda_handler`)는 세 종류의 이벤트를 처리합�
 | 백엔드가 400, 422 등으로 요청을 거부함           | 재시도하지 않고, 보내지 못한 목록을 S3 문서의 `unsent_competitions`에 남깁니다.                                                            |
 | 일부 게시물의 응답이 잘못됨                      | 텍스트 단계에서는 해당 게시물만 제외하고 사유를 S3 문서의 `failed`에 기록합니다. 이미지 단계에서는 텍스트 단계 값으로 전송합니다.          |
 
+`COMPETITIONS_API_URL`에 주소를 여러 개 지정하면 같은 결과를 모든 주소에 동시에 전송하며, `X_AI_API_KEY`는 공통으로 사용합니다. 모든 주소가 받아야 전송 성공으로 처리합니다. 일부만 실패하면 Lambda 재시도에서는 아직 받지 못한 주소에만 다시 보냅니다. 백엔드가 오류로 응답한 실패 알림에는 주소별 결과를 `servers`에 담습니다.
+
 텍스트 배치가 재제출 후에도 실패하면 수집 위치를 갱신하지 않으므로 다음 수집에서 같은 게시물부터 다시 시도합니다.
 
 ## 🧩 기술 스택
@@ -136,7 +138,7 @@ python -m pip install -r src/requirements.txt pytest
 | ------------------------------------------- | :--: | ---------------------------------------------------- |
 | `OPENAI_API_KEY`                            |  ✓   | OpenAI API 키                                        |
 | `BATCH_CONTEXT_S3_BUCKET`                   |  ✓   | 중간 데이터와 수집 상태를 저장할 S3 버킷             |
-| `COMPETITIONS_API_URL`                      |  ✓   | 추출 결과를 전송할 백엔드 API 주소                   |
+| `COMPETITIONS_API_URL`                      |  ✓   | 추출 결과를 전송할 백엔드 API 주소 (쉼표로 여러 개)  |
 | `X_AI_API_KEY`                              |  ✓   | 백엔드 요청의 `X-AI-API-Key` 헤더 값                 |
 | `AWS_REGION`                                | 로컬 | S3·Lambda 클라이언트의 리전                          |
 | `LAMBDA_API_GATEWAY_URL`                    | 웹훅 | 웹훅을 받을 API Gateway 주소                         |

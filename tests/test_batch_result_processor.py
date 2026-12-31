@@ -106,7 +106,9 @@ class FakeEnv:
         self.uploaded: list[str] = []
         self.files: dict[str, str] = {}
         self.batches: dict[str, SimpleNamespace] = {}
+        self.posted_urls: list[str] = []
         self.post_error: Exception | None = None
+        self.url_errors: dict[str, Exception] = {}  # 특정 백엔드 주소만 실패
 
         env = self
 
@@ -145,9 +147,11 @@ class FakeEnv:
         async def ensure(request_type):
             env.webhooks_ensured.append(request_type)
 
-        def post(competitions, x_ai_api_key):
-            if env.post_error:
-                raise env.post_error
+        def post(competitions, x_ai_api_key, url):
+            env.posted_urls.append(url)
+            error = env.url_errors.get(url) or env.post_error
+            if error:
+                raise error
             env.posted.append(competitions)
             return _response(201, '{"message": "등록됨"}'.encode())
 
@@ -1006,6 +1010,7 @@ def test_permanent_backend_rejection_stops_webhook_retry(env):
     assert result["backend_response"] == {
         "status_code": 422,
         "body": {"message": "invalid"},
+        "servers": {settings.COMPETITIONS_API_URL: 422},
     }
     batch_doc = env.store[TEXT_KEY]
     assert batch_doc["backend_error"]["status_code"] == 422
@@ -1026,6 +1031,114 @@ def test_retryable_backend_errors_propagate(env, status_code):
         )
     assert "processed_at" not in env.store[TEXT_KEY]
     assert env.state_saves == []
+
+
+# ---------- 여러 백엔드로 전송 ----------
+
+URL_A = "https://a.test/batch"
+URL_B = "https://b.test/batch"
+
+
+@pytest.fixture
+def two_backends(env, monkeypatch):
+    monkeypatch.setattr(settings, "COMPETITIONS_API_URL", f"{URL_A},{URL_B}")
+    env.store[TEXT_KEY] = _text_batch_doc({"uos-0": uos_context("공모전")})
+    return env
+
+
+def _process_text():
+    return asyncio.run(
+        text_stage.process_text_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
+    )
+
+
+def test_sends_same_competitions_to_all_backends(two_backends):
+    env = two_backends
+    result = _process_text()
+
+    assert sorted(env.posted_urls) == [URL_A, URL_B]
+    assert env.posted[0] == env.posted[1]
+    # 두 곳에 보내도 건수는 게시물 기준
+    assert result["sent"] == 1 and result["rejected"] == 0
+    assert result["backend_response"] == {
+        "status_code": 201,
+        "body": {"message": "등록됨"},
+    }
+    assert env.store[TEXT_KEY]["backend_sent_at"]
+
+
+@pytest.mark.parametrize("failing, healthy", [(URL_A, URL_B), (URL_B, URL_A)])
+@pytest.mark.parametrize(
+    "make_error, outcome",
+    [
+        (lambda: _http_error(503), 503),
+        (lambda: requests.ConnectionError("down"), "실패 (ConnectionError)"),
+    ],
+)
+def test_retry_sends_only_to_failed_backend(
+    two_backends, failing, healthy, make_error, outcome
+):
+    """한 곳이 실패해도 다른 곳에는 전송되고, Lambda 재시도에서는 실패한 곳에만 다시 보냄"""
+    env = two_backends
+    env.url_errors[failing] = make_error()
+    with pytest.raises(requests.RequestException) as raised:
+        _process_text()
+
+    assert sorted(env.posted_urls) == [URL_A, URL_B]
+    assert raised.value.backend_servers == {failing: outcome, healthy: 201}
+    batch_doc = env.store[TEXT_KEY]
+    assert list(batch_doc["backend_accepted"]) == [healthy]
+    assert "backend_sent_at" not in batch_doc and "processed_at" not in batch_doc
+    assert env.state_saves == []
+
+    env.posted_urls.clear()
+    env.url_errors.clear()
+    result = _process_text()
+
+    assert env.posted_urls == [failing]
+    assert result["sent"] == 1
+    assert env.store[TEXT_KEY]["processed_at"]
+
+
+def test_one_backend_rejection_is_reported_with_all_results(two_backends):
+    env = two_backends
+    env.url_errors[URL_B] = _http_error(422)
+    result = _process_text()
+
+    assert result["sent"] == 0 and result["rejected"] == 1
+    assert result["backend_response"] == {
+        "status_code": 422,
+        "body": {"message": "invalid"},
+        "servers": {URL_A: 201, URL_B: 422},
+    }
+    batch_doc = env.store[TEXT_KEY]
+    assert batch_doc["backend_error"]["servers"] == {URL_A: 201, URL_B: 422}
+    assert len(batch_doc["unsent_competitions"]) == 1
+    assert batch_doc["processed_at"]
+
+
+def test_retryable_failure_takes_priority_over_rejection(two_backends):
+    """한 곳은 거부, 한 곳은 일시적 오류면 재시도로 해결될 수 있으므로 예외 전파"""
+    env = two_backends
+    env.url_errors.update({URL_A: _http_error(422), URL_B: _http_error(503)})
+    with pytest.raises(requests.HTTPError) as raised:
+        _process_text()
+
+    assert raised.value.response.status_code == 503
+    assert raised.value.backend_servers == {URL_A: 422, URL_B: 503}
+    assert "processed_at" not in env.store[TEXT_KEY]
+
+
+def test_accepted_record_save_failure_keeps_original_error(two_backends, monkeypatch):
+    env = two_backends
+    env.url_errors[URL_B] = _http_error(503)
+
+    def failing_save(key, batch_doc):
+        raise RuntimeError("s3 down")
+
+    monkeypatch.setattr(finalize, "save_batch_context", failing_save)
+    with pytest.raises(requests.HTTPError):
+        _process_text()
 
 
 def test_submit_without_text_requests_processes_immediately(env, monkeypatch):

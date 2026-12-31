@@ -328,6 +328,28 @@ def test_settings_require_lists_all_missing_names(monkeypatch, value):
         settings.require(*PIPELINE_REQUIRED_SETTINGS)
 
 
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("https://a.test", ["https://a.test"]),
+        ("https://a.test,https://b.test", ["https://a.test", "https://b.test"]),
+        # 공백, 빈 항목, 중복 주소는 제거
+        (" https://a.test , ,https://b.test,https://a.test,", ["https://a.test", "https://b.test"]),
+    ],
+)
+def test_competitions_api_urls_are_split_by_comma(monkeypatch, value, expected):
+    monkeypatch.setattr(settings, "COMPETITIONS_API_URL", value)
+    assert settings.competitions_api_urls == expected
+
+
+@pytest.mark.parametrize("value", [None, "", " , "])
+def test_competitions_api_urls_requires_an_address(monkeypatch, value):
+    """주소 없이 전송한 것으로 처리되지 않도록 예외 발생"""
+    monkeypatch.setattr(settings, "COMPETITIONS_API_URL", value)
+    with pytest.raises(MissingSettingsError, match="COMPETITIONS_API_URL"):
+        settings.competitions_api_urls
+
+
 def test_schedule_event_fails_before_collecting_without_settings(monkeypatch):
     """배치를 제출한 뒤 결과 처리에서 실패하지 않도록 수집 전에 중단"""
     runs = []

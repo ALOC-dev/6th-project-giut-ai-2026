@@ -29,6 +29,7 @@ class Settings:
     LOG_S3_PREFIX = os.getenv("LOG_S3_PREFIX", "logs")
 
     X_AI_API_KEY = os.getenv("X_AI_API_KEY")
+    # 추출 결과를 전송할 백엔드 주소 (쉼표로 구분해 여러 개 지정 가능, 사용 시 competitions_api_urls)
     COMPETITIONS_API_URL = os.getenv("COMPETITIONS_API_URL")
 
     # 처리 성공·실패 알림을 발행할 SNS 토픽 (없으면 알림만 생략)
@@ -42,6 +43,15 @@ class Settings:
     OPENAI_WEBHOOK_SECRET_IMAGE = os.getenv("OPENAI_WEBHOOK_SECRET_IMAGE")
 
     TIMEZONE = ZoneInfo("Asia/Seoul")
+
+    @property
+    def competitions_api_urls(self) -> list[str]:
+        """COMPETITIONS_API_URL을 쉼표로 나눈 주소 목록 (공백·중복 제거, 주소가 없으면 MissingSettingsError)"""
+        urls = [url.strip() for url in (self.COMPETITIONS_API_URL or "").split(",")]
+        urls = list(dict.fromkeys(url for url in urls if url))
+        if not urls:
+            raise MissingSettingsError("COMPETITIONS_API_URL에 전송할 주소가 없음")
+        return urls
 
     def require(self, *names: str) -> None:
         """필수 환경변수 중 비어 있는 것이 있으면 누락된 이름을 모두 담아 MissingSettingsError

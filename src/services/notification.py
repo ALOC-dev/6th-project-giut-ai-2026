@@ -465,7 +465,11 @@ def notify_error(
             # 실패 알림은 그대로 보냄
             logger.exception("실패한 단계를 합친 알림에 반영하지 못함")
         if isinstance(exc, BackendResponseError):
-            return _publish_error_response(summarize_response(exc.response), log_uris)
+            response = summarize_response(exc.response)
+            servers = getattr(exc, "backend_servers", None)
+            if servers:
+                response["servers"] = servers
+            return _publish_error_response(response, log_uris)
         return _publish(
             "SNS_ON_FAILURE_ARN",
             f"[giut-ai] Failure: {type(exc).__name__}"[:MAX_SUBJECT_CHARS],
