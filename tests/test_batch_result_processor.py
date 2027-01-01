@@ -12,7 +12,7 @@ import requests
 from common.types import ActivityKind, Category, TargetParticipants
 from config.settings import settings
 from llm import batch_webhooks
-from llm.prompts import CONTEST_IMAGE_PROMPT, FIELDS_DESCRIPTION, UOS_IMAGE_PROMPT
+from llm.prompts import CONTEST_IMAGE_PROMPT, FIELD_DESCRIPTIONS, UOS_IMAGE_PROMPT
 from services import backend_client, backend_delivery, notification
 from services.backend_client import BackendResponseError
 from services.batch import jobs as batch_jobs
@@ -31,7 +31,7 @@ from storage.batch_context import _json_default
 
 TEXT_KEY = "batch_contexts/20261129T1200.json"
 IMAGE_KEY = "batch_contexts/20261129T1200_image.json"
-UOS_KEYS = [key for key in FIELDS_DESCRIPTION if key != "title"]
+UOS_KEYS = [key for key in FIELD_DESCRIPTIONS if key != "title"]
 FULL = {
     "host_organization": "서울시립대",
     "target_participants": "대학생만 가능",
@@ -160,7 +160,14 @@ class FakeEnv:
         for module in (dispatcher, batch_jobs):
             monkeypatch.setattr(module, "client", fake_client)
         # 컨텍스트 문서를 읽고 쓰는 모든 모듈
-        for module in (batch_jobs, collection, finalize, text_stage, image_stage, dispatcher):
+        for module in (
+            batch_jobs,
+            collection,
+            finalize,
+            text_stage,
+            image_stage,
+            dispatcher,
+        ):
             monkeypatch.setattr(module, "save_batch_context", self.save)
         for module in (text_stage, image_stage, dispatcher):
             monkeypatch.setattr(module, "load_batch_context", self.load)
@@ -235,7 +242,10 @@ def env(monkeypatch):
         (ok_line("a", {"wrong": 1}), "형식 오류"),
         ({"custom_id": "a", "response": {"status_code": 200}}, "choices 없음"),
         (
-            {"custom_id": "a", "response": {"status_code": 200, "body": {"choices": []}}},
+            {
+                "custom_id": "a",
+                "response": {"status_code": 200, "body": {"choices": []}},
+            },
             "choices 없음",
         ),
         (
@@ -374,11 +384,19 @@ def test_text_stage_warns_suspicious_dates(caplog):
         [
             ok_line(
                 "uos-0",
-                {**FULL, "application_start_at": None, "application_end_at": "2026-01-15"},
+                {
+                    **FULL,
+                    "application_start_at": None,
+                    "application_end_at": "2026-01-15",
+                },
             ),
             ok_line(
                 "uos-1",
-                {**FULL, "application_start_at": "2099-12-28", "application_end_at": "2099-01-15"},
+                {
+                    **FULL,
+                    "application_start_at": "2099-12-28",
+                    "application_end_at": "2099-01-15",
+                },
             ),
         ]
     )
@@ -450,7 +468,9 @@ def test_image_request_line_uses_image_prompt_and_missing_keys():
             ok_line("contest_korea-1", {"summary": "요약"}),
         ]
     )
-    _, image_contexts, image_lines = text_stage.merge_text_batch_results(page_contexts, output)
+    _, image_contexts, image_lines = text_stage.merge_text_batch_results(
+        page_contexts, output
+    )
     lines = {line["custom_id"]: line for line in image_lines}
 
     uos_body = lines["uos-1"]["body"]
@@ -475,11 +495,16 @@ def test_image_request_line_uses_image_prompt_and_missing_keys():
 def test_image_request_line_keeps_reference_date():
     """텍스트 단계의 기준일을 이미지 컨텍스트와 이미지 요청에도 그대로 전달"""
     page_contexts = {
-        "uos-1": {**uos_context("시립대", images=["b.png"]), "reference_date": "2026-12-20"}
+        "uos-1": {
+            **uos_context("시립대", images=["b.png"]),
+            "reference_date": "2026-12-20",
+        }
     }
     output = jsonl([ok_line("uos-1", {**FULL, "summary": None})])
 
-    _, image_contexts, image_lines = text_stage.merge_text_batch_results(page_contexts, output)
+    _, image_contexts, image_lines = text_stage.merge_text_batch_results(
+        page_contexts, output
+    )
 
     assert image_contexts["uos-1"]["reference_date"] == "2026-12-20"
     user_content = image_lines[0]["body"]["messages"][1]["content"]
@@ -709,12 +734,12 @@ def test_concurrent_duplicate_webhooks_process_once(env, monkeypatch):
         return {"ok": "text"}
 
     monkeypatch.setitem(dispatcher._PROCESSORS, "text", slow_text)
-    env.add_batch(
-        "b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, ""
-    )
+    env.add_batch("b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, "")
 
     async def run_both():
-        first = asyncio.create_task(dispatcher.process_completed_batch("b-text", "text"))
+        first = asyncio.create_task(
+            dispatcher.process_completed_batch("b-text", "text")
+        )
         await started.wait()
         # 첫 실행이 처리 중일 때 들어온 중복 웹훅
         with pytest.raises(dispatcher.BatchLockedError):
@@ -735,9 +760,7 @@ def test_processing_lock_released_after_failure(env, monkeypatch):
         raise RuntimeError("s3 down")
 
     monkeypatch.setitem(dispatcher._PROCESSORS, "text", boom)
-    env.add_batch(
-        "b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, ""
-    )
+    env.add_batch("b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, "")
 
     with pytest.raises(RuntimeError, match="s3 down"):
         asyncio.run(dispatcher.process_completed_batch("b-text", "text"))
@@ -755,9 +778,7 @@ def test_processing_lock_release_failure_keeps_result(env, monkeypatch):
 
     monkeypatch.setitem(dispatcher._PROCESSORS, "text", fake_text)
     monkeypatch.setattr(dispatcher, "release_processing_lock", failing_release)
-    env.add_batch(
-        "b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, ""
-    )
+    env.add_batch("b-text", {"request_type": "text", "context_s3_key": TEXT_KEY}, "")
 
     assert asyncio.run(dispatcher.process_completed_batch("b-text", "text")) == {
         "ok": "text"
@@ -967,13 +988,18 @@ def _response(status_code: int, content: bytes) -> requests.Response:
 
 
 def _http_error(status_code: int) -> requests.HTTPError:
-    return requests.HTTPError(response=_response(status_code, b'{"message": "invalid"}'))
+    return requests.HTTPError(
+        response=_response(status_code, b'{"message": "invalid"}')
+    )
 
 
 def test_summarize_response_non_json_and_oversized():
     assert backend_client.summarize_response(_response(200, b"ok"))["body"] == "ok"
     big = _response(200, b'"' + b"a" * backend_client.MAX_RESPONSE_BODY_BYTES + b'"')
-    assert len(backend_client.summarize_response(big)["body"]) < backend_client.MAX_RESPONSE_BODY_BYTES
+    assert (
+        len(backend_client.summarize_response(big)["body"])
+        < backend_client.MAX_RESPONSE_BODY_BYTES
+    )
 
 
 def test_backend_response_kept_when_reprocessed_after_send(env, monkeypatch):
@@ -1028,7 +1054,9 @@ def test_retryable_backend_errors_propagate(env, status_code):
 
     with pytest.raises(requests.HTTPError):
         asyncio.run(
-            text_stage.process_text_batch_results(jsonl([ok_line("uos-0", FULL)]), TEXT_KEY)
+            text_stage.process_text_batch_results(
+                jsonl([ok_line("uos-0", FULL)]), TEXT_KEY
+            )
         )
     assert "processed_at" not in env.store[TEXT_KEY]
     assert env.state_saves == []
@@ -1903,4 +1931,3 @@ def test_ensure_batch_webhook_existing(monkeypatch, gateway):
 def test_ensure_batch_webhook_swallows_errors(monkeypatch, gateway):
     _use_webhooks(monkeypatch, FakeWebhooks(fail=True))
     assert asyncio.run(batch_webhooks.ensure_batch_webhook("text")) is None
-

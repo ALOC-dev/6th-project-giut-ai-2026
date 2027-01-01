@@ -8,7 +8,7 @@ import asyncio
 import logging
 from typing import Iterable
 
-from llm.prompts import FIELDS_DESCRIPTION
+from llm.prompts import FIELD_DESCRIPTIONS
 from services.batch.jobs import submit_base64_image_batch
 from services.batch.output import (
     BatchResponseError,
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 def _deserialize_image_fields(fields: dict) -> dict:
     """S3에 문자열로 저장된 텍스트 단계 필드를 다시 파이썬 객체로 변환"""
-    typed = deserialize_fields({key: fields.get(key) for key in FIELDS_DESCRIPTION})
+    typed = deserialize_fields({key: fields.get(key) for key in FIELD_DESCRIPTIONS})
     typed["images"] = fields.get("images")
     typed["urls"] = fields.get("urls")
     return typed
@@ -84,9 +84,7 @@ def merge_image_batch_results(
 
             # 날짜를 이미지에서 새로 채운 경우만 검사 (텍스트 단계 값은 이미 검사함)
             if any(key in DATE_KEYS for key in context["keys"]):
-                warn_suspicious_dates(
-                    fields, context.get("reference_date"), source_url
-                )
+                warn_suspicious_dates(fields, context.get("reference_date"), source_url)
             ensure_valid_activity(fields)
             competitions.append(finalize_competition(fields))
         except ActivityFilteredError as exc:
@@ -102,7 +100,10 @@ def merge_image_batch_results(
 
 
 async def _retry_image_fetch_failures(
-    context_s3_key: str, batch_doc: dict, page_contexts: dict[str, dict], outputs: list[dict]
+    context_s3_key: str,
+    batch_doc: dict,
+    page_contexts: dict[str, dict],
+    outputs: list[dict],
 ) -> set[str]:
     """이미지 로드 오류인 페이지를 base64 이미지로 다시 만들어 재시도 배치로 제출
 
@@ -189,7 +190,9 @@ async def process_image_batch_results(
             len(page_contexts),
         )
     elif not competitions:
-        logger.info("이미지 단계에서 전송할 공모전이 없음 (페이지 %d건)", len(page_contexts))
+        logger.info(
+            "이미지 단계에서 전송할 공모전이 없음 (페이지 %d건)", len(page_contexts)
+        )
     await mark_processed(context_s3_key, batch_doc)
     report_failures("이미지", context_s3_key, failed)
     log_batch_usage(

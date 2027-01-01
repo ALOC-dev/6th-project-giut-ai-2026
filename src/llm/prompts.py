@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from common.types import ActivityKind, BatchRequestType, Category
 from config.settings import settings
 
-FIELDS_DESCRIPTION = {
+FIELD_DESCRIPTIONS = {
     "title": "- title (string): 공모전명(활동명) (실제 활동의 정식 명칭을 횟수, 수식어 등 생략 없이 명사형으로 작성)",
     "host_organization": "- host_organization (string): 주최기관 (후원기관은 미포함)",
     "target_participants": "- target_participants (string): 참가 가능 대상('대학생만 가능', '대학생 및 일반인'('전 국민 누구나'도 포함), '대학생 참여 불가능'(초/중/고등학생 등 어린이·청소년 대상, 기업·직장인·특정 단체 소속자 대상, 이 외 대학 재·휴학생 불가능으로 명시된 경우) 중 해당되는 것 택1) '대학생'에는 대학원생도 포함되며 졸업생은 포함되지 않음. 참가 대상이 명시되지 않은 경우 null",
@@ -92,5 +92,5 @@ UOS_PROMPTS = PromptSet(
 
 
 if __name__ == "__main__":
-    print(FIELDS_DESCRIPTION["activity_kind"])
-    print(FIELDS_DESCRIPTION["category"])
+    print(FIELD_DESCRIPTIONS["activity_kind"])
+    print(FIELD_DESCRIPTIONS["category"])

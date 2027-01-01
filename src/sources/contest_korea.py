@@ -10,18 +10,14 @@ from bs4 import BeautifulSoup
 import requests
 
 from config.settings import settings
-from llm.prompts import FIELDS_DESCRIPTION
+from llm.prompts import FIELD_DESCRIPTIONS
 from parsers.contest_korea_parser import parse_contest_korea
 from sources.base import Source
 
 logger = logging.getLogger(__name__)
 
-CONTEST_LIST = (
-    "https://www.contestkorea.com/sub/list.php?int_gbn=1"  # 공모전/대회
-)
-ACTIVITY_LIST = (
-    "https://www.contestkorea.com/sub/list.php?int_gbn=2"  # 대외활동
-)
+CONTEST_LIST = "https://www.contestkorea.com/sub/list.php?int_gbn=1"  # 공모전/대회
+ACTIVITY_LIST = "https://www.contestkorea.com/sub/list.php?int_gbn=2"  # 대외활동
 SCAN_LIMIT = 30  # 각 목록 앞 30개에서 새 게시물만 선택
 # 상세 페이지 파싱을 시도하는 최대 수집 횟수 (첫 수집 포함, 삭제된 글 등을 계속 재시도하지 않도록 제한)
 MAX_DETAIL_ATTEMPTS = 3
@@ -64,9 +60,7 @@ async def _contest_korea_detail_urls(list_url: str, last_str_no: int) -> list[st
         response = await asyncio.to_thread(
             requests.get,
             page_url,
-            params=(
-                {"int_gbn": int_gbn, **FILTERS} if first_page else None
-            ),
+            params=({"int_gbn": int_gbn, **FILTERS} if first_page else None),
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=30,
         )
@@ -145,9 +139,7 @@ class ContestKoreaSource(Source):
         names = list(LISTS)
         url_lists = await asyncio.gather(
             *(
-                _contest_korea_detail_urls(
-                    LISTS[name], last_str_nos[name]
-                )
+                _contest_korea_detail_urls(LISTS[name], last_str_nos[name])
                 for name in names
             )
         )
@@ -196,15 +188,21 @@ class ContestKoreaSource(Source):
         source_url = page["source_url"]
         str_no = contest_korea_str_no(source_url)
         if str_no is None or len(str(str_no)) <= 8:
-            logger.warning("콘테스트코리아 게시일을 str_no에서 읽을 수 없음: %s", source_url)
+            logger.warning(
+                "콘테스트코리아 게시일을 str_no에서 읽을 수 없음: %s", source_url
+            )
             return None
         try:
             posted = datetime.strptime(str(str_no)[:8], "%Y%m%d").date()
         except ValueError:
-            logger.warning("콘테스트코리아 str_no의 날짜가 올바르지 않음: %s", source_url)
+            logger.warning(
+                "콘테스트코리아 str_no의 날짜가 올바르지 않음: %s", source_url
+            )
             return None
         if posted > _today():
-            logger.warning("콘테스트코리아 게시일이 미래 날짜임 (%s): %s", posted, source_url)
+            logger.warning(
+                "콘테스트코리아 게시일이 미래 날짜임 (%s): %s", posted, source_url
+            )
             return None
         return posted
 
@@ -214,12 +212,12 @@ class ContestKoreaSource(Source):
         본문 텍스트가 없거나 비어 있는 필드가 없으면 텍스트 요청 없음
         """
         custom_id = f"{self.name}-{contest_korea_str_no(page['source_url']) or index}"
-        keys = [key for key in FIELDS_DESCRIPTION if page.get(key) is None]
+        keys = [key for key in FIELD_DESCRIPTIONS if page.get(key) is None]
 
         context = {
             "source_url": page["source_url"],
             "prefilled": {
-                key: page.get(key) for key in FIELDS_DESCRIPTION if key not in keys
+                key: page.get(key) for key in FIELD_DESCRIPTIONS if key not in keys
             },
             "images": [page["main_image_link"], *page["detail_image_links"]],
             "urls": page["urls"],

@@ -8,7 +8,7 @@ from api.dto import CompetitionBatchRequest
 from common.types import ActivityKind, Category, TargetParticipants
 from config.settings import settings
 from llm.schema import ExtractedFields
-from llm.prompts import FIELDS_DESCRIPTION
+from llm.prompts import FIELD_DESCRIPTIONS
 from services.backend_client import summarize_response
 from services.backend_delivery import deliver_competitions
 from storage.batch_context import save_batch_context
@@ -16,7 +16,7 @@ from storage.batch_context import save_batch_context
 logger = logging.getLogger(__name__)
 
 # CompetitionBatchRequest로 보낼 필드 (context의 source, keys 등 내부용 키 제외)
-COMPETITION_FIELDS = (*FIELDS_DESCRIPTION, "images", "urls")
+COMPETITION_FIELDS = (*FIELD_DESCRIPTIONS, "images", "urls")
 
 
 class ActivityFilteredError(Exception):
@@ -78,9 +78,7 @@ def deserialize_fields(fields: dict) -> dict:
     """S3에 문자열로 저장된 필드 값(Enum value, ISO 날짜)을 다시 파이썬 객체로 변환"""
     if not fields:
         return {}
-    return (
-        ExtractedFields.subset_model(list(fields)).model_validate(fields).to_dict()
-    )
+    return ExtractedFields.subset_model(list(fields)).model_validate(fields).to_dict()
 
 
 def build_competition_fields(context: dict) -> dict:
@@ -88,7 +86,7 @@ def build_competition_fields(context: dict) -> dict:
 
     ActivityFilteredError: 등록 기준에 맞지 않는 활동
     """
-    fields = {key: None for key in FIELDS_DESCRIPTION}
+    fields = {key: None for key in FIELD_DESCRIPTIONS}
     fields.update(deserialize_fields(context.get("prefilled", {})))
     fields.update({key: context[key] for key in COMPETITION_FIELDS if key in context})
     if fields.get("images") is not None:
@@ -147,7 +145,9 @@ def annotate_exception(exc: Exception, **info) -> None:
         logger.warning("예외에 알림 정보를 표시하지 못함: %s", type(exc).__name__)
 
 
-async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dict]) -> bool:
+async def post_once(
+    context_s3_key: str, batch_doc: dict, competitions: list[dict]
+) -> bool:
     """모든 백엔드에 전송 후 문서에 backend_sent_at 기록 (이후 단계 실패로 재처리될 때 중복 전송 방지)
 
     COMPETITIONS_API_URL의 모든 주소가 받아야 전송 성공. 일부만 실패하면 실패로 처리하되,
@@ -203,7 +203,9 @@ async def post_once(context_s3_key: str, batch_doc: dict, competitions: list[dic
             )
             if accepted:
                 try:
-                    await asyncio.to_thread(save_batch_context, context_s3_key, batch_doc)
+                    await asyncio.to_thread(
+                        save_batch_context, context_s3_key, batch_doc
+                    )
                 except Exception:
                     # 원래 예외를 가리지 않도록 로그만 남김 (다시 보내도 백엔드가 중복을 건너뜀)
                     logger.exception("전송된 백엔드 기록 실패: %s", context_s3_key)

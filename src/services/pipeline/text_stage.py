@@ -10,7 +10,7 @@ import asyncio
 import logging
 from typing import Iterable
 
-from llm.prompts import FIELDS_DESCRIPTION
+from llm.prompts import FIELD_DESCRIPTIONS
 from services.batch.jobs import submit_image_batch
 from services.batch.output import (
     BatchResponseError,
@@ -64,7 +64,7 @@ def merge_text_batch_results(
                 context.update(parse_response_line(line, context["keys"]))
             fields = build_competition_fields(context)
 
-            missing_keys = [key for key in FIELDS_DESCRIPTION if fields[key] is None]
+            missing_keys = [key for key in FIELD_DESCRIPTIONS if fields[key] is None]
             image_urls = fields.get("images") or []
             if missing_keys and image_urls:
                 image_lines.append(

@@ -8,7 +8,7 @@ from typing import Any
 
 from common.types import UrlType
 from config.settings import settings
-from llm.prompts import FIELDS_DESCRIPTION, UOS_PROMPTS
+from llm.prompts import FIELD_DESCRIPTIONS, UOS_PROMPTS
 from parsers.uos_rss_parser import parse_uos_rss
 from sources.base import Source
 from utils.official_url import (
@@ -104,7 +104,9 @@ class UosSource(Source):
             new_state[name] = end.isoformat()
             for page in feed:
                 url = page["source_url"]
-                if url not in collected and _published_in_range(page, collect_from, end):
+                if url not in collected and _published_in_range(
+                    page, collect_from, end
+                ):
                     pages.setdefault(url, page)
 
         collected.update(
@@ -123,13 +125,15 @@ class UosSource(Source):
 
     def posted_date(self, page: dict) -> date | None:
         published_at = _published_at(page)
-        return published_at.astimezone(settings.TIMEZONE).date() if published_at else None
+        return (
+            published_at.astimezone(settings.TIMEZONE).date() if published_at else None
+        )
 
     def build_request(self, index: int, page: dict) -> tuple[str, dict, str]:
         custom_id = f"{self.name}-{index}"
         page_text = page["title"] + "\n" + page["body"]
         # 제목은 RSS피드에서 이미 제공하므로 추출할 키에서 제외
-        keys = [key for key in FIELDS_DESCRIPTION if key != "title"]
+        keys = [key for key in FIELD_DESCRIPTIONS if key != "title"]
 
         context = {
             "source_url": page["source_url"],

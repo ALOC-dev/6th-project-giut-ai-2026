@@ -7,7 +7,7 @@ from openai.lib._parsing._completions import type_to_response_format_param
 from common.types import BatchRequestType
 from llm.schema import ExtractedFields
 from llm.openai_client import EXTRACTION_REQUEST_PARAMS
-from llm.prompts import FIELDS_DESCRIPTION
+from llm.prompts import FIELD_DESCRIPTIONS
 from sources import get_source
 
 BATCH_ENDPOINT = "/v1/chat/completions"
@@ -69,7 +69,7 @@ def _request_line(
     (developer 프롬프트는 요청마다 같게 유지해 프롬프트 캐시를 깨지 않도록 함)
     """
     prompt, prompt_cache_key = get_source(source_name).prompts.get(request_type)
-    prompt += "\n".join(FIELDS_DESCRIPTION[key] for key in keys)
+    prompt += "\n".join(FIELD_DESCRIPTIONS[key] for key in keys)
     if reference_date:
         user_content = [
             {"type": "text", "text": f"{REFERENCE_DATE_LABEL}: {reference_date}"},

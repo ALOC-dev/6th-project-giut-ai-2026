@@ -10,7 +10,7 @@ from config.settings import settings
 from llm.prompts import (
     CONTEST_IMAGE_PROMPT,
     CONTEST_PROMPTS,
-    FIELDS_DESCRIPTION,
+    FIELD_DESCRIPTIONS,
     UOS_PROMPTS,
     UOS_TEXT_PROMPT,
 )
@@ -71,7 +71,7 @@ def test_contest_korea_last_str_nos_default_and_saved():
 
 
 def _contest_korea_page(**fields):
-    page = {key: None for key in FIELDS_DESCRIPTION}
+    page = {key: None for key in FIELD_DESCRIPTIONS}
     page.update(
         source_url="https://www.contestkorea.com/sub/view.php?str_no=202611290007",
         main_image_link="main.png",
@@ -407,7 +407,16 @@ def test_uos_same_url_in_both_feeds_is_collected_once(uos_feeds):
 
 
 @pytest.mark.parametrize(
-    "state", [None, "x", {}, {"collected": ["old"]}, {"general": 3}, {"general": "x"}, {"general": "2026-11-01"}]
+    "state",
+    [
+        None,
+        "x",
+        {},
+        {"collected": ["old"]},
+        {"general": 3},
+        {"general": "x"},
+        {"general": "2026-11-01"},
+    ],
 )
 def test_uos_uses_current_window_without_valid_state(uos_feeds, state):
     """상태가 없거나 형식이 잘못됐거나 시간대가 없으면 이번 구간만 수집"""
@@ -545,4 +554,6 @@ def test_prompts_have_no_fixed_year():
             prompt, _ = prompt_set.get(request_type)
             assert "올해" not in prompt
     for key in ("application_start_at", "application_end_at"):
-        assert request_lines.REFERENCE_DATE_LABEL.split("(")[0] in FIELDS_DESCRIPTION[key]
+        assert (
+            request_lines.REFERENCE_DATE_LABEL.split("(")[0] in FIELD_DESCRIPTIONS[key]
+        )
