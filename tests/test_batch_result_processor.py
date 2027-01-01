@@ -618,6 +618,7 @@ def test_process_image_batch_results(env):
         "sent": 2,
         "rejected": 0,
         "failed": 0,
+        "filtered": 1,
         "failures": [],
         "backend_error": None,
         "backend_response": {"status_code": 201, "body": {"message": "등록됨"}},
@@ -1499,6 +1500,66 @@ def test_text_and_image_stages_send_one_mail(env, mails):
         "body": [{"message": "등록됨"}, {"message": "등록됨"}],
         "log_files": [f"s3://logs/{TEXT_KEY}", f"s3://logs/{IMAGE_KEY}"],
     }
+    assert _pending_keys(env) == []
+
+
+def _all_filtered_message(count: int, *context_keys: str) -> dict:
+    return {
+        "message": "수집된 게시물이 모두 필터링되어 보낼 게시물이 없습니다.",
+        "filtered_count": count,
+        "log_files": [f"s3://logs/{key}" for key in context_keys],
+    }
+
+
+def _filtered_line(custom_id: str, keys: list[str]) -> dict:
+    return ok_line(custom_id, empty(keys, application_end_at="2020-01-01"))
+
+
+def test_mail_when_text_stage_filters_every_page(env, mails):
+    """이미지가 있어도 텍스트 단계에서 걸러지면 이미지 배치를 기다리지 않고 바로 알림"""
+    env.store[TEXT_KEY] = _text_batch_doc(
+        {"uos-0": uos_context("마감"), "uos-1": uos_context("마감2", ["b.png"])}
+    )
+    output = jsonl([_filtered_line(cid, UOS_KEYS) for cid in ("uos-0", "uos-1")])
+    result = _run_stage(text_stage.process_text_batch_results, output, TEXT_KEY)
+
+    assert (result["sent"], result["filtered"], result["image_requests"]) == (0, 2, 0)
+    assert env.posted == []
+    assert mails == [("success", _all_filtered_message(2, TEXT_KEY))]
+
+
+def test_mail_when_remaining_pages_are_filtered_in_later_stages(
+    env, mails, base64_images
+):
+    """다음 단계로 넘긴 게시물은 필터링된 건수에 중복해서 세지 않음"""
+    env.store[TEXT_KEY] = _text_batch_doc(
+        {
+            "uos-0": uos_context("마감"),
+            "uos-1": uos_context("이미지에서마감", ["b.png"]),
+            "uos-2": uos_context("재시도에서마감", ["c.png"]),
+        }
+    )
+    output = jsonl(
+        [
+            _filtered_line("uos-0", UOS_KEYS),
+            ok_line("uos-1", empty(UOS_KEYS, summary="요약1")),
+            ok_line("uos-2", empty(UOS_KEYS, summary="요약2")),
+        ]
+    )
+    text = _run_stage(text_stage.process_text_batch_results, output, TEXT_KEY)
+    keys = {cid: c["keys"] for cid, c in env.store[IMAGE_KEY]["contexts"].items()}
+    output = jsonl([_filtered_line("uos-1", keys["uos-1"]), fetch_error_line("uos-2")])
+    image = _run_stage(image_stage.process_image_batch_results, output, IMAGE_KEY)
+    assert mails == []
+
+    output = jsonl([_filtered_line("uos-2", keys["uos-2"])])
+    retry = _run_stage(image_stage.process_image_batch_results, output, B64_KEY)
+
+    assert [result["filtered"] for result in (text, image, retry)] == [1, 1, 1]
+    assert env.posted == []
+    assert mails == [
+        ("success", _all_filtered_message(3, TEXT_KEY, IMAGE_KEY, B64_KEY))
+    ]
     assert _pending_keys(env) == []
 
 

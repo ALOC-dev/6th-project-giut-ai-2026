@@ -74,9 +74,8 @@ async def process_completed_batch(
     if not context_s3_key:
         raise RuntimeError(f"배치 metadata에 context_s3_key가 없음: {batch_id}")
 
-    # 웹훅이 동시에 중복 수신되면 하나만 처리. 나머지는 정상 종료하지 않고 예외를 내
-    # Lambda 비동기 재시도에 맡김 (잠금을 잡은 실행이 끝내 실패해도 배치가 유실되지 않도록.
-    # 그 실행이 성공했다면 재시도는 이미 처리된 컨텍스트로 보고 건너뜀)
+    # 웹훅이 동시에 중복 수신되면 하나만 처리. 나머지는 정상 종료하지 않고 예외를 내 Lambda 비동기 재시도에 맡김
+    # (잠금을 잡은 실행이 끝내 실패해도 배치가 유실되지 않도록. 그 실행이 성공했다면 재시도는 이미 처리된 컨텍스트로 보고 건너뜀)
     if lock_expires_at is None:
         lock_expires_at = datetime.now(settings.TIMEZONE) + LAMBDA_MAX_TIMEOUT
     acquired = await asyncio.to_thread(
