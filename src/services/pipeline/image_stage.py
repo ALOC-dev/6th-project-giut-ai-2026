@@ -157,7 +157,8 @@ async def process_image_batch_results(
     (base64 재시도 배치에서 또 실패하면 텍스트 단계 값으로 전송)
 
     반환값: total(이미지 요청 페이지 수), sent(전송 건수), rejected(백엔드가 거부한 건수),
-        failed(처리하지 못한 페이지 수), failures(그 페이지들의 주소와 사유), backend_error,
+        failed(처리하지 못한 페이지 수), filtered(등록 기준에 맞지 않아 걸러진 페이지 수),
+        failures(처리하지 못한 페이지들의 주소와 사유), backend_error,
         backend_response(백엔드 응답 status_code·body, 전송하지 않았으면 None),
         base64_retry_requests(base64로 재시도한 페이지 수), base64_batch_id,
         base64_context_s3_key, text_context_key(짝이 되는 텍스트 배치 컨텍스트 키), context_s3_key
@@ -200,6 +201,7 @@ async def process_image_batch_results(
         "sent": len(competitions) if sent else 0,
         "rejected": 0 if sent else len(competitions),
         "failed": len(failed),
+        "filtered": len(merge_contexts) - len(competitions) - len(failed),
         "failures": describe_failures(page_contexts, failed),
         "backend_error": (batch_doc.get("backend_error") or {}).get("status_code"),
         "backend_response": batch_doc.get("backend_response"),

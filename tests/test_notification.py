@@ -809,14 +809,6 @@ def test_failed_pages_are_notified_even_if_response_publish_fails(sns, monkeypat
     assert [call["TopicArn"] for call in sns.published] == [FAILURE_TOPIC]
 
 
-def test_all_filtered_pages_are_not_notified(sns):
-    """모두 필터링되었거나 이미지 단계로 넘어간 경우는 실패가 아님"""
-    notification.notify_result(
-        {"sent": 0, "rejected": 0, "failed": 0, "backend_response": None}, []
-    )
-    assert sns.published == []
-
-
 # ---------- 단계별 결과를 합쳐 한 번만 알림 ----------
 
 TEXT_KEY = "ctx/20261230T0000.json"
@@ -824,7 +816,7 @@ IMAGE_KEY = "ctx/20261230T0000_image.json"
 B64_KEY = "ctx/20261230T0000_image_b64.json"
 
 
-def _stage_result(ids, *, failed=0, status_code=201, **keys) -> dict:
+def _stage_result(ids, *, failed=0, filtered=0, status_code=201, **keys) -> dict:
     """ids: 백엔드로 보낸 공모전 id (None이면 전송하지 않음)"""
     accepted = status_code < 400
     response = None
@@ -835,6 +827,7 @@ def _stage_result(ids, *, failed=0, status_code=201, **keys) -> dict:
         "sent": len(ids or []) if accepted else 0,
         "rejected": 0 if accepted else len(ids),
         "failed": failed,
+        "filtered": filtered,
         "backend_response": response,
         **keys,
     }
@@ -934,10 +927,55 @@ def test_one_stage_without_response(sns, text_ids, image_ids):
     }
 
 
-def test_no_mail_when_no_stage_sent_anything(sns, fake_attempt_s3):
-    notification.notify_result(_text_result(None), [])
-    notification.notify_result(_image_result(None), [])
-    assert sns.published == [] and fake_attempt_s3.objects == {}
+def test_all_filtered_without_image_stage_is_notified_as_success(sns):
+    result = _text_result(None, has_image=False, filtered=2)
+    notification.notify_result(result, ["s3://text"])
+
+    assert _sent_mails(sns) == [
+        (SUCCESS_TOPIC, "[giut-ai] Success: all pages filtered (filtered 2)")
+    ]
+    assert _message_json(sns.published[0]["Message"]) == {
+        "message": "수집된 게시물이 모두 필터링되어 보낼 게시물이 없습니다.",
+        "filtered_count": 2,
+        "log_files": ["s3://text"],
+    }
+
+
+@pytest.mark.parametrize("text_filtered", [0, 2])
+def test_all_filtered_is_notified_after_last_stage(sns, fake_attempt_s3, text_filtered):
+    notification.notify_result(_text_result(None, filtered=text_filtered), ["s3://text"])
+    assert sns.published == []
+
+    notification.notify_result(_image_result(None, filtered=1), ["s3://image"])
+
+    (call,) = sns.published
+    message = _message_json(call["Message"])
+    assert call["TopicArn"] == SUCCESS_TOPIC
+    assert message["filtered_count"] == text_filtered + 1
+    assert message["log_files"] == ["s3://text", "s3://image"]
+    assert fake_attempt_s3.objects == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        {"ids": None, "failed": 1, "failures": ["https://a (ValueError: x)"]},
+        {"ids": [1], "status_code": 422},
+    ],
+)
+def test_filtered_with_failure_sends_only_failure(sns, fake_attempt_s3, text):
+    """일부가 실패했으면 모두 필터링된 것이 아니므로 실패만 알림"""
+    notification.notify_result(_text_result(**text, filtered=1), [])
+    notification.notify_result(_image_result(None, filtered=1), [])
+    assert [topic for topic, _ in _sent_mails(sns)] == [FAILURE_TOPIC]
+    assert fake_attempt_s3.objects == {}
+
+
+def test_pending_result_is_kept_if_all_filtered_publish_fails(sns):
+    notification.notify_result(_text_result(None, filtered=1), [])
+    sns.error = RuntimeError("sns down")
+    notification.notify_result(_image_result(None, filtered=1), [])
+    assert pending_results.load_pending_result(TEXT_KEY)["filtered_count"] == 1
 
 
 def test_rejection_is_sent_immediately_and_counted_in_merged_mail(sns):
@@ -1235,9 +1273,10 @@ def test_load_failure_in_last_stage_keeps_unread_result(sns, fake_attempt_s3, mo
 
 
 def test_unread_result_is_kept_if_no_mail_was_sent(sns, fake_attempt_s3, monkeypatch):
+    """읽지 못한 단계에 등록된 게시물이 있을 수 있으므로 모두 필터링됐다고 알리지 않음"""
     notification.notify_result(_text_result([1]), [])
     restore = _fail_loading(monkeypatch, fake_attempt_s3, "20261230T0000.json")
-    notification.notify_result(_image_result(None), [])
+    notification.notify_result(_image_result(None, filtered=1), [])
     restore()
 
     assert sns.published == []
@@ -1339,6 +1378,22 @@ def test_final_text_failure_is_shown_in_image_mail(sns):
     message = _message_json(sns.published[1]["Message"])
     assert _status_codes(message) == {"text": 500, "image": 201}
     assert (message["success_count"], message["failed_count"]) == (1, 1)
+
+
+def test_filtered_count_includes_stage_failed_after_post(sns):
+    """전송할 것이 없던 텍스트 단계가 수집 상태 저장에서 최종 실패해도 필터링 건수에 포함"""
+    doc = {
+        "image_context_s3_key": IMAGE_KEY,
+        "image_custom_ids": ["p-3"],
+        "contexts": {"p-1": {}, "p-2": {}, "p-3": {}},
+        "backend_sent_at": "2026-12-30T01:00:00",
+        "sent_count": 0,
+    }
+    _fail_stage(TEXT_KEY, doc, RuntimeError("s3 down"))
+    notification.notify_result(_image_result(None, filtered=1), [])
+
+    assert [topic for topic, _ in _sent_mails(sns)] == [FAILURE_TOPIC, SUCCESS_TOPIC]
+    assert _message_json(sns.published[1]["Message"])["filtered_count"] == 3
 
 
 def test_final_failure_without_earlier_success_sends_only_failure(sns):

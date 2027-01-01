@@ -1,6 +1,7 @@
 """처리 결과(백엔드 응답)와 실패를 읽기 좋게 포맷팅해 SNS(→ 이메일)로 알림
 
-- SNS_ON_SUCCESS_ARN: 백엔드가 정상 응답한 결과(모든 단계가 끝나면 합쳐서 한 번), 새 게시물이 없는 정기 수집
+- SNS_ON_SUCCESS_ARN: 백엔드가 정상 응답한 결과(모든 단계가 끝나면 합쳐서 한 번),
+  모든 단계에서 게시물이 전부 필터링된 결과, 새 게시물이 없는 정기 수집
 - SNS_ON_FAILURE_ARN: 예외로 끝난 실행, 백엔드가 4xx/5xx로 응답한 실행,
   수집·추출에 실패한 게시물 (나머지 게시물의 백엔드 전송 결과와 별도로 발행)
 
@@ -262,6 +263,22 @@ def _merge_bodies(stages: list[dict]) -> object:
     return merged
 
 
+def _publish_all_filtered(stages: list[dict], log_uris: list[str]) -> bool:
+    """모든 게시물이 필터링되어 보낼 것이 없었음을 성공으로 발행"""
+    filtered_count = sum(stage.get("filtered_count", 0) for stage in stages)
+    return _publish(
+        "SNS_ON_SUCCESS_ARN",
+        f"[giut-ai] Success: all pages filtered (filtered {filtered_count})",
+        _to_json(
+            {
+                "message": "수집된 게시물이 모두 필터링되어 보낼 게시물이 없습니다.",
+                "filtered_count": filtered_count,
+                "log_files": log_uris,
+            }
+        ),
+    )
+
+
 def _finish_stage(
     stage: dict,
     context_key: str | None,
@@ -271,8 +288,8 @@ def _finish_stage(
     """단계 결과를 다음 단계에 맡기거나, 마지막 단계면 앞 단계 결과와 합쳐 성공으로 알림
 
     stage: status_code(전송하지 않았거나 예외로 끝났으면 설명 문자열), success_count, failed_count,
-        body(백엔드가 받아들인 경우만), log_files
-    등록된 게시물이 있는 단계가 하나도 없으면 발행하지 않음 (실패는 따로 알림)
+        filtered_count, body(백엔드가 받아들인 경우만), log_files
+    등록된 게시물이 있는 단계가 하나도 없으면 모두 필터링된 경우만 발행 (실패는 따로 알림)
     """
     if next_context_key:
         if _hand_over(context_key, stage, next_context_key):
@@ -298,15 +315,27 @@ def _finish_stage(
         key: sum(value[key] for value in stages.values())
         for key in ("success_count", "failed_count")
     }
+    merged_log_uris = [uri for value in stages.values() for uri in value["log_files"]]
     accepted = [value for value in stages.values() if _is_accepted(value)]
-    if not accepted or _publish(
-        "SNS_ON_SUCCESS_ARN",
-        f"[giut-ai] Success: backend response{_count_text(counts)}",
-        format_response(
-            {**status_codes, **counts, "body": _merge_bodies(accepted)},
-            [uri for value in stages.values() for uri in value["log_files"]],
-        ),
-    ):
+    # 결과를 확인하지 못한 단계가 있으면 모두 필터링됐다고 단정할 수 없으므로 제외
+    all_filtered = (
+        all(code == NOT_SENT for code in status_codes.values())
+        and counts["failed_count"] == 0
+        and any(value.get("filtered_count") for value in stages.values())
+    )
+    is_done = True  # 알릴 내용이 없으면 보관한 결과만 정리
+    if accepted:
+        is_done = _publish(
+            "SNS_ON_SUCCESS_ARN",
+            f"[giut-ai] Success: backend response{_count_text(counts)}",
+            format_response(
+                {**status_codes, **counts, "body": _merge_bodies(accepted)},
+                merged_log_uris,
+            ),
+        )
+    elif all_filtered:
+        is_done = _publish_all_filtered(list(stages.values()), merged_log_uris)
+    if is_done:
         for key in pending_keys:
             clear_pending_result(key)
 
@@ -328,6 +357,7 @@ def _notify_backend_response(result: dict, log_uris: list[str]) -> None:
     stage = {
         "status_code": response["status_code"] if response else NOT_SENT,
         **counts,
+        "filtered_count": result.get("filtered", 0),
         "log_files": log_uris,
     }
     if _is_accepted(stage):
@@ -359,10 +389,16 @@ def _notify_failed_stage(exc: Exception, log_uris: list[str]) -> None:
 
 
 def _failed_stage_result(exc: Exception, batch_doc: dict) -> dict:
-    """예외로 끝난 단계의 상태 코드와 성공/실패 건수"""
+    """예외로 끝난 단계의 상태 코드와 성공/실패/필터링 건수"""
     failed_count = getattr(exc, "failed_count", None)
     response = batch_doc.get("backend_response")
     sent = bool(batch_doc.get("backend_sent_at"))
+    # 다음 단계로 넘긴 페이지는 그 단계에서 셈
+    handed_over = {
+        *batch_doc.get("image_custom_ids", []),
+        *batch_doc.get("base64_custom_ids", []),
+    }
+    page_count = len(batch_doc.get("contexts", {}).keys() - handed_over)
     if failed_count is None and (sent or response):
         # 백엔드 전송은 끝났고 그 뒤(수집 상태 저장 등)에 실패: 실제 전송 결과를 알림
         unsent = [] if sent else batch_doc.get("unsent_competitions", [])
@@ -371,16 +407,15 @@ def _failed_stage_result(exc: Exception, batch_doc: dict) -> dict:
             "success_count": batch_doc.get("sent_count", 0) if sent else 0,
             "failed_count": len(batch_doc.get("failed", {})) + len(unsent),
         }
+        stage["filtered_count"] = (
+            page_count - stage["success_count"] - stage["failed_count"]
+        )
         if _is_accepted(stage):
             stage["body"] = response.get("body")
         return stage
     if failed_count is None:
-        # 백엔드 전송 전에 실패: 이 단계의 페이지 전체 (다음 단계로 넘긴 페이지는 그 단계에서 셈)
-        handed_over = {
-            *batch_doc.get("image_custom_ids", []),
-            *batch_doc.get("base64_custom_ids", []),
-        }
-        failed_count = len(batch_doc.get("contexts", {}).keys() - handed_over)
+        # 백엔드 전송 전에 실패: 이 단계의 페이지 전체
+        failed_count = page_count
     return {
         "status_code": (
             exc.response.status_code
@@ -415,7 +450,7 @@ def _notify_failed_pages(result: dict, log_uris: list[str]) -> None:
 
 
 def notify_result(result: dict | None, log_uris: list[str]) -> None:
-    """예외 없이 끝난 실행을 알림 (배치 제출만 했거나 모두 필터링된 실행 등은 알리지 않음)
+    """예외 없이 끝난 실행을 알림 (배치 제출만 했거나 이미 처리된 배치를 건너뛴 실행 등은 알리지 않음)
 
     백엔드로 전송한 게시물의 결과와 처리하지 못한 게시물은 따로 알리므로 한 실행에서 둘 다 발행될 수 있음
     발행 실패는 로그만 남김 (예외를 전파하면 이미 끝난 처리를 Lambda가 재시도함)

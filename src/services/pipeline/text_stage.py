@@ -116,7 +116,8 @@ async def process_text_batch_results(
     이미 처리 완료된 컨텍스트면 아무것도 하지 않음 (웹훅 중복 수신 대비)
 
     반환값: total(페이지 수), sent(전송 건수), rejected(백엔드가 거부한 건수),
-        failed(처리하지 못한 페이지 수), failures(그 페이지들의 주소와 사유), backend_error,
+        failed(처리하지 못한 페이지 수), filtered(등록 기준에 맞지 않아 걸러진 페이지 수),
+        failures(처리하지 못한 페이지들의 주소와 사유), backend_error,
         backend_response(백엔드 응답 status_code·body, 전송하지 않았으면 None), image_requests(이미지 배치 요청 수),
         image_batch_id, image_context_s3_key, context_s3_key
     """
@@ -174,6 +175,9 @@ async def process_text_batch_results(
         "sent": len(competitions) if sent else 0,
         "rejected": 0 if sent else len(competitions),
         "failed": len(failed),
+        "filtered": (
+            len(page_contexts) - len(competitions) - len(image_contexts) - len(failed)
+        ),
         "failures": describe_failures(page_contexts, failed),
         "backend_error": (batch_doc.get("backend_error") or {}).get("status_code"),
         "backend_response": batch_doc.get("backend_response"),
